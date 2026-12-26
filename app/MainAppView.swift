@@ -791,11 +791,12 @@ final class VisionAI {
 
   private func connected() async throws -> URLSessionWebSocketTask {
     if let socket { return socket }
-    var components = URLComponents(string: Self.endpoint)!
-    components.queryItems = [URLQueryItem(name: "key", value: apiKey)]
-    guard let url = components.url else { throw URLError(.badURL) }
+    guard let url = URL(string: Self.endpoint) else { throw URLError(.badURL) }
+    // The key travels in a header, the way Google's own libraries send it, not in the address.
+    var request = URLRequest(url: url)
+    request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
     let config = Self.configs[configIndex]
-    let ws = URLSession.shared.webSocketTask(with: url)
+    let ws = URLSession.shared.webSocketTask(with: request)
     ws.maximumMessageSize = 16 * 1024 * 1024
     socket = ws
     ws.resume()
