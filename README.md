@@ -29,6 +29,12 @@ After each answer it keeps listening, so just keep talking. Say **"stop"** or **
 
 A chime means it started listening. A soft beep every 5 seconds means the mic is on; change or turn it off under the gear.
 
+## Using other apps
+Tap **Start**, then switch to Instagram, TikTok or anything else; Lil Boom keeps listening. Turn on **TikTok mode** so their sound stays normal (it listens with the iPhone mic; without it, it uses the glasses mic and other sound drops to call quality). When it hears you it turns other sound down. iPhone does not let a background app pause another app. Texting and Snapchat's last step need Lil Boom on screen.
+
+## iPhone camera
+Switch on **iPhone camera** to use the back camera instead of the glasses. iPhone only allows this while Lil Boom is on screen.
+
 ## Texting
 Say **"Lil Boom, text Tony get on the game"**. It reads it back and waits 5 seconds. Say **"no"** or a correction to hold it.
 

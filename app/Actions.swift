@@ -1,32 +1,36 @@
-// The things Lil Boom can do: record a snap and send a text.
+// The iPhone camera, and the things Lil Boom can do: record a snap and send a text.
 
 import AVFoundation
 import Contacts
+import CoreImage
 import CoreMedia
 import MessageUI
 import Photos
+import SwiftUI
 import UIKit
 
 // MARK: - Recording
 
-// Records the glasses video with the microphone. The newest two seconds are held back,
-// so the word "done" can be cut off the end.
+// Records the camera with the microphone: glasses video is saved as it arrives,
+// iPhone video is encoded. Saying "done" is trimmed off the end.
 final class SnapRecorder: @unchecked Sendable {
   static let shared = SnapRecorder()
 
-  private static let holdBack = 2.0
   private static let rates: Set<Double> = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
 
   private let lock = NSLock()
   private var armed = false
+  private var usesPhone = false
   private var micRate = 0.0
   private var soundRate = 0.0
   private var soundFrames: Int64 = 0
+  private var openedAt = Date()
   private var lastFrameAt = Date.distantPast
   private var writer: AVAssetWriter?
-  private var video: VideoCaptureHandler?
+  private var glassesVideo: VideoCaptureHandler?
+  private var phoneVideo: AVAssetWriterInput?
+  private var phoneStart = CMTime.zero
   private var sound: AVAssetWriterInput?
-  private var held: [(at: Date, isVideo: Bool, sample: CMSampleBuffer)] = []
 
   // True once the first picture is in the file.
   var isRunning: Bool {
@@ -42,11 +46,12 @@ final class SnapRecorder: @unchecked Sendable {
     return Date().timeIntervalSince(lastFrameAt)
   }
 
-  func start() {
+  func start(phone: Bool) {
     lock.lock()
     defer { lock.unlock() }
     writer?.cancelWriting()
     clear()
+    usesPhone = phone
     armed = true
     lastFrameAt = Date()
   }
@@ -59,17 +64,38 @@ final class SnapRecorder: @unchecked Sendable {
     clear()
   }
 
-  // Every camera frame, off the main thread.
+  // Every glasses frame (already compressed), off the main thread.
   func appendVideo(_ sample: CMSampleBuffer) {
     lock.lock()
     defer { lock.unlock() }
-    guard armed else { return }
+    guard armed, !usesPhone else { return }
     lastFrameAt = Date()
     if writer == nil {
       // A video has to begin on a full picture.
       guard sample.isHEVCKeyframe(), open(with: sample) else { return }
     }
-    hold(sample, isVideo: true)
+    glassesVideo?.appendVideoFrame(sample)
+  }
+
+  // Every iPhone camera frame, off the main thread.
+  func appendPhoneVideo(_ sample: CMSampleBuffer) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard armed, usesPhone else { return }
+    lastFrameAt = Date()
+    if writer == nil, !open(with: sample) { return }
+    guard let input = phoneVideo, input.isReadyForMoreMediaData else { return }
+    var timing = CMSampleTimingInfo(
+      duration: .invalid,
+      presentationTimeStamp: CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sample), phoneStart),
+      decodeTimeStamp: .invalid)
+    var moved: CMSampleBuffer?
+    if CMSampleBufferCreateCopyWithNewTiming(
+      allocator: kCFAllocatorDefault, sampleBuffer: sample, sampleTimingEntryCount: 1,
+      sampleTimingArray: &timing, sampleBufferOut: &moved) == noErr, let moved
+    {
+      input.append(moved)
+    }
   }
 
   // Every microphone buffer, off the main thread.
@@ -77,49 +103,44 @@ final class SnapRecorder: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     micRate = buffer.format.sampleRate
-    guard armed, writer != nil, sound != nil, micRate == soundRate,
+    guard armed, writer != nil, let input = sound, input.isReadyForMoreMediaData, micRate == soundRate,
       let sample = Self.sample(from: buffer, at: soundFrames)
     else { return }
     soundFrames += Int64(buffer.frameLength)
-    hold(sample, isVideo: false)
+    input.append(sample)
   }
 
-  // Closes the file. Anything that arrived after `cut` is left out.
+  // Closes the file. Anything that arrived after `cut` is trimmed off.
   func finish(cut: Date?) async -> URL? {
-    let parts = close()
-    guard let writer = parts.writer else { return nil }
-    for item in parts.held where item.at <= (cut ?? .distantFuture) {
-      if item.isVideo {
-        parts.video?.appendVideoFrame(item.sample)
-      } else if let input = parts.sound, input.isReadyForMoreMediaData {
-        input.append(item.sample)
-      }
-      // Give the writer a moment so it does not drop the last pieces.
-      try? await Task.sleep(for: .milliseconds(3))
-    }
-    parts.video?.stop()
-    parts.sound?.markAsFinished()
+    guard let writer = close(cut: cut) else { return nil }
     await writer.finishWriting()
     return writer.status == .completed ? writer.outputURL : nil
   }
 
-  private func close() -> (
-    writer: AVAssetWriter?, video: VideoCaptureHandler?, sound: AVAssetWriterInput?,
-    held: [(at: Date, isVideo: Bool, sample: CMSampleBuffer)]
-  ) {
+  private func close(cut: Date?) -> AVAssetWriter? {
     lock.lock()
     defer { lock.unlock() }
-    let parts = (writer: writer, video: video, sound: sound, held: held)
+    guard let open = writer else {
+      clear()
+      return nil
+    }
+    glassesVideo?.stop()
+    phoneVideo?.markAsFinished()
+    sound?.markAsFinished()
+    if let cut {
+      let seconds = cut.timeIntervalSince(openedAt)
+      if seconds > 0.5 { open.endSession(atSourceTime: CMTime(seconds: seconds, preferredTimescale: 600)) }
+    }
     clear()
-    return parts
+    return open
   }
 
   private func clear() {
     armed = false
     writer = nil
-    video = nil
+    glassesVideo = nil
+    phoneVideo = nil
     sound = nil
-    held = []
     soundFrames = 0
     soundRate = 0
   }
@@ -131,8 +152,24 @@ final class SnapRecorder: @unchecked Sendable {
       .appendingPathComponent("snap_\(Int(Date().timeIntervalSince1970 * 1000)).mov")
     guard size.width > 0, size.height > 0, let newWriter = try? AVAssetWriter(outputURL: url, fileType: .mov)
     else { return false }
-    let newVideo = VideoCaptureHandler(
-      writer: newWriter, width: Int(size.width), height: Int(size.height), sourceFormatHint: format)
+
+    var newGlasses: VideoCaptureHandler?
+    var newPhone: AVAssetWriterInput?
+    if usesPhone {
+      let settings: [String: Any] = [
+        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoWidthKey: Int(size.width),
+        AVVideoHeightKey: Int(size.height),
+      ]
+      let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+      input.expectsMediaDataInRealTime = true
+      guard newWriter.canAdd(input) else { return false }
+      newWriter.add(input)
+      newPhone = input
+    } else {
+      newGlasses = VideoCaptureHandler(
+        writer: newWriter, width: Int(size.width), height: Int(size.height), sourceFormatHint: format)
+    }
 
     var newSound: AVAssetWriterInput?
     if micRate > 0 {
@@ -151,28 +188,15 @@ final class SnapRecorder: @unchecked Sendable {
 
     guard newWriter.startWriting() else { return false }
     newWriter.startSession(atSourceTime: .zero)
-    newVideo.start()
+    newGlasses?.start()
     writer = newWriter
-    video = newVideo
+    glassesVideo = newGlasses
+    phoneVideo = newPhone
+    phoneStart = CMSampleBufferGetPresentationTimeStamp(sample)
     sound = newSound
     soundRate = micRate
+    openedAt = Date()
     return true
-  }
-
-  private func hold(_ sample: CMSampleBuffer, isVideo: Bool) {
-    held.append((at: Date(), isVideo: isVideo, sample: sample))
-    let cutoff = Date().addingTimeInterval(-Self.holdBack)
-    var written = 0
-    for item in held {
-      if item.at > cutoff { break }
-      if item.isVideo {
-        video?.appendVideoFrame(item.sample)
-      } else if let sound, sound.isReadyForMoreMediaData {
-        sound.append(item.sample)
-      }
-      written += 1
-    }
-    held.removeFirst(written)
   }
 
   // Copies the mic buffer into the form the video writer wants.
@@ -205,6 +229,89 @@ final class SnapRecorder: @unchecked Sendable {
     else { return nil }
     return made
   }
+}
+
+// MARK: - iPhone camera
+
+// The back camera, used instead of the glasses only when the switch is on.
+// iPhone stops the camera whenever Lil Boom is not on screen.
+final class PhoneCamera: NSObject, @unchecked Sendable, AVCaptureVideoDataOutputSampleBufferDelegate {
+  static let shared = PhoneCamera()
+  let session = AVCaptureSession()
+
+  // Everything below is only touched on this queue.
+  private let queue = DispatchQueue(label: "lilboom.phonecamera")
+  private let context = CIContext()
+  private var configured = false
+  private var sharedAt = Date.distantPast
+
+  static func allowed() async -> Bool {
+    await AVCaptureDevice.requestAccess(for: .video)
+  }
+
+  func start() {
+    queue.async { [self] in
+      if !configured { configure() }
+      if configured, !session.isRunning { session.startRunning() }
+    }
+  }
+
+  func stop() {
+    queue.async { [self] in
+      if session.isRunning { session.stopRunning() }
+    }
+  }
+
+  private func configure() {
+    session.beginConfiguration()
+    defer { session.commitConfiguration() }
+    // Leave the sound setup to the assistant.
+    session.automaticallyConfiguresApplicationAudioSession = false
+    if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
+    guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+      let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input)
+    else { return }
+    let output = AVCaptureVideoDataOutput()
+    output.alwaysDiscardsLateVideoFrames = true
+    output.setSampleBufferDelegate(self, queue: queue)
+    session.addInput(input)
+    guard session.canAddOutput(output) else { return }
+    session.addOutput(output)
+    if let connection = output.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
+      connection.videoRotationAngle = 90
+    }
+    configured = true
+  }
+
+  func captureOutput(
+    _ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection
+  ) {
+    SnapRecorder.shared.appendPhoneVideo(sample)
+    // The assistant only needs a few pictures a second.
+    guard Date().timeIntervalSince(sharedAt) > 0.2, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
+    sharedAt = Date()
+    let picture = CIImage(cvPixelBuffer: pixels)
+    guard let made = context.createCGImage(picture, from: picture.extent) else { return }
+    let image = UIImage(cgImage: made)
+    Task { @MainActor in VisionAI.shared.newPhoneFrame(image) }
+  }
+}
+
+// What the iPhone camera sees.
+struct PhonePreview: UIViewRepresentable {
+  final class LayerView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+  }
+
+  func makeUIView(context: Context) -> LayerView {
+    let view = LayerView()
+    let layer = view.layer as? AVCaptureVideoPreviewLayer
+    layer?.session = PhoneCamera.shared.session
+    layer?.videoGravity = .resizeAspectFill
+    return view
+  }
+
+  func updateUIView(_ view: LayerView, context: Context) {}
 }
 
 // MARK: - Contacts

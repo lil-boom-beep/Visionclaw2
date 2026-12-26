@@ -39,6 +39,7 @@ info["CFBundleDisplayName"] = "Lil Boom"
 info["NSMicrophoneUsageDescription"] = "Lets you talk to the AI."
 info["NSSpeechRecognitionUsageDescription"] = "Listens for your wake word and question."
 info["NSContactsUsageDescription"] = "Finds who you want to text."
+info["NSCameraUsageDescription"] = "Uses the iPhone camera when you switch it on."
 info["NSPhotoLibraryAddUsageDescription"] = "Saves the videos you record."
 plist.write_bytes(plistlib.dumps(info))
 

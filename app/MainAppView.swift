@@ -32,6 +32,8 @@ struct MainAppView: View {
 struct VisionAIBar: View {
   @AppStorage("wakeWord") private var wakeWord = "Lil Boom"
   @State private var showSettings = false
+  @AppStorage("phoneCamera") private var phoneCamera = false
+  @AppStorage("phoneMic") private var phoneMic = false
 
   private static let brand = LinearGradient(
     colors: [.cyan, .purple, .pink], startPoint: .leading, endPoint: .trailing)
@@ -51,7 +53,7 @@ struct VisionAIBar: View {
             Spacer(minLength: 0)
             if ai.phase != .off {
               Label(
-                ai.cameraLive ? "Camera on" : "No camera",
+                ai.cameraLive ? (phoneCamera ? "iPhone camera" : "Glasses camera") : "No camera",
                 systemImage: ai.cameraLive ? "video.fill" : "video.slash.fill"
               )
               .font(.caption2.weight(.semibold))
@@ -63,6 +65,22 @@ struct VisionAIBar: View {
             .lineLimit(3)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+      }
+      if phoneCamera, ai.phase != .off {
+        PhonePreview()
+          .frame(height: 150)
+          .clipShape(RoundedRectangle(cornerRadius: 14))
+      }
+      HStack(spacing: 8) {
+        chip("iPhone camera", icon: "iphone", on: phoneCamera) {
+          phoneCamera.toggle()
+          ai.cameraSourceChanged()
+        }
+        chip("TikTok mode", icon: "music.note", on: phoneMic) {
+          phoneMic.toggle()
+          ai.audioModeChanged()
+        }
+        Spacer(minLength: 0)
       }
       if ai.sentPhoto != nil || !ai.caption.isEmpty {
         HStack(alignment: .top, spacing: 10) {
@@ -81,6 +99,15 @@ struct VisionAIBar: View {
         }
         .padding(10)
         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+      }
+      if ai.waitingText != nil, ai.phase == .waiting {
+        Button {
+          ai.sendWaitingText()
+        } label: {
+          Label("Send that text", systemImage: "message.fill").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Color.green)
       }
       if ai.snapURL != nil, ai.phase == .waiting {
         Button {
@@ -142,6 +169,18 @@ struct VisionAIBar: View {
     .background(Color.black)
     .sheet(isPresented: $showSettings, onDismiss: { ai.settingsChanged() }) { VisionAISettings() }
     .onOpenURL { ai.opened($0) }
+  }
+
+  private func chip(
+    _ title: String, icon: String, on: Bool, flip: @escaping @MainActor () -> Void
+  ) -> some View {
+    Button(action: flip) {
+      Label(title, systemImage: on ? "checkmark.circle.fill" : icon)
+        .font(.caption.weight(.semibold))
+    }
+    .buttonStyle(.bordered)
+    .buttonBorderShape(.capsule)
+    .tint(on ? Color.cyan : Color.gray)
   }
 
   private func action(
@@ -240,6 +279,7 @@ struct VisionAISettings: View {
   @AppStorage("micBeepLevel") private var micBeepLevel = 0.03
   @AppStorage("greetBack") private var greetBack = true
   @AppStorage("autoSend") private var autoSend = false
+  @AppStorage("duckOthers") private var duckOthers = true
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -265,6 +305,10 @@ struct VisionAISettings: View {
           Toggle("Keep listening after answers", isOn: $conversation)
           Toggle("Say hi back", isOn: $greetBack)
         }
+        Section("Other apps") {
+          Toggle("Turn other sound down while I talk", isOn: $duckOthers)
+          Text("Turn on TikTok mode on the main screen so videos and music sound normal. It listens with the iPhone mic.")
+        }
         Section("Texting") {
           Toggle("Send by itself (needs shortcut)", isOn: $autoSend)
           Text(autoSend
@@ -289,6 +333,7 @@ struct VisionAISettings: View {
           Text("A chime means it started listening. The soft beep means the mic is on.")
           Text("\"Text Tony get on the game\": it reads it back and waits 5 seconds. Say \"no\" or a correction to hold it.")
           Text("\"Snap this\": it records until you say \"done\". You tap the last step in Snapchat.")
+          Text("iPhone camera: uses the back camera instead of the glasses, only while Lil Boom is on screen.")
           Text("Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.")
         }
       }
@@ -317,6 +362,7 @@ final class VisionAI {
   private(set) var waitingForFollowUp = false
   private(set) var asking = false
   private(set) var snapURL: URL?
+  private(set) var waitingText: (person: Person, message: String)?
 
   var isOn: Bool { phase != .off }
 
@@ -378,6 +424,15 @@ final class VisionAI {
   @ObservationIgnored private var greeting = false
   @ObservationIgnored private var recordingStartedAt = Date()
   @ObservationIgnored private var doneHeardAt: Date?
+  @ObservationIgnored private var ducking = false
+
+  private var usesPhoneCamera: Bool { UserDefaults.standard.bool(forKey: "phoneCamera") }
+  private var usesPhoneMic: Bool { UserDefaults.standard.bool(forKey: "phoneMic") }
+
+  private var wantsDucking: Bool {
+    let allowed = UserDefaults.standard.object(forKey: "duckOthers") as? Bool ?? true
+    return allowed && phase != .off && phase != .waiting
+  }
 
   // Tried in order, so one retired model or setting does not break the app.
   private static let configs: [(model: String, search: Bool, sharp: Bool, actions: Bool)] = [
@@ -533,6 +588,8 @@ final class VisionAI {
     actionTask = nil
     announcer.hush()
     SnapRecorder.shared.cancel()
+    PhoneCamera.shared.stop()
+    ducking = false
     asking = false
     answerOpen = false
     ticker?.cancel()
@@ -551,7 +608,29 @@ final class VisionAI {
     UIApplication.shared.isIdleTimerDisabled = false
   }
 
+  // The iPhone camera switch was flipped.
+  func cameraSourceChanged() {
+    if phase == .recording { cancelSnap() }
+    latestFrame = nil
+    latestFrameAt = .distantPast
+    bestFrame = nil
+    hiResPhoto = nil
+    photoPending = false
+    if usesPhoneCamera {
+      if startedCamera { camera?.endSession() }
+      startedCamera = false
+    } else {
+      PhoneCamera.shared.stop()
+    }
+    if isOn { Task { await self.startCamera() } }
+  }
+
   private func startCamera() async {
+    if usesPhoneCamera {
+      if await PhoneCamera.allowed(), isOn, usesPhoneCamera { PhoneCamera.shared.start() }
+      return
+    }
+    PhoneCamera.shared.stop()
     guard !startingCamera, let camera, !camera.hasStream else { return }
     startingCamera = true
     defer { startingCamera = false }
@@ -588,6 +667,7 @@ final class VisionAI {
     }
     let live = Date().timeIntervalSince(latestFrameAt) < 2
     if live != cameraLive { cameraLive = live }
+    updateDucking()
     micBeep()
 
     switch phase {
@@ -961,7 +1041,9 @@ final class VisionAI {
 
   private func answer(_ text: String, pictures: Bool = true) async {
     // The real photo takes about a second to arrive from the glasses.
-    while !Task.isCancelled, pictures, photoPending, Date().timeIntervalSince(photoAskedAt) < 2.5 {
+    while !Task.isCancelled, pictures, photoPending,
+      Date().timeIntervalSince(photoAskedAt) < (bestFrame == nil ? 4.5 : 2.5)
+    {
       try? await Task.sleep(for: .milliseconds(100))
     }
     if Task.isCancelled { return }
@@ -1152,8 +1234,44 @@ final class VisionAI {
 
   private func startAudio() throws {
     let pipe = VoiceAudio()
-    try pipe.start(feeding: feed)
+    let duck = wantsDucking
+    try pipe.start(feeding: feed, phoneMic: usesPhoneMic, duck: duck)
+    ducking = duck
     audio = pipe
+  }
+
+  private func restartAudio() {
+    audio?.stop()
+    audio = nil
+    do {
+      try startAudio()
+      listenAgain()
+    } catch {
+      // The clock tries again.
+    }
+  }
+
+  // TikTok mode was flipped.
+  func audioModeChanged() {
+    if isOn { restartAudio() }
+  }
+
+  // Lowers other apps while you talk to it, and lets them back up after.
+  private func updateDucking() {
+    let wanted = wantsDucking
+    guard wanted != ducking, audio?.isRunning == true else { return }
+    ducking = wanted
+    let session = AVAudioSession.sharedInstance()
+    try? VoiceAudio.configure(phoneMic: usesPhoneMic, duck: wanted)
+    try? session.setActive(true)
+    // Ending the session is the sure way to give back their volume, but iPhone may not
+    // let the mic start again from the background, so only do it with the app on screen.
+    if !wanted, UIApplication.shared.applicationState == .active, session.isOtherAudioPlaying {
+      audio?.stop()
+      audio = nil
+      try? session.setActive(false, options: .notifyOthersOnDeactivation)
+      restartAudio()
+    }
   }
 
   private nonisolated static func speechAllowed() async -> Bool {
@@ -1218,10 +1336,8 @@ final class VisionAI {
     if Task.isCancelled { return "Not sent: cancelled." }
     phase = .confirming
     status = "Getting that text ready"
+    waitingText = nil
     guard !who.isEmpty, !message.isEmpty else { return "Not sent. Ask who it is for and what to say." }
-    guard UIApplication.shared.applicationState == .active else {
-      return "Not sent: the phone is locked or Lil Boom is not on screen. Tell them to open Lil Boom and ask again."
-    }
     guard await PhoneBook.allowed() else {
       return "Not sent: Lil Boom cannot see their contacts. Tell them to allow it in iPhone Settings."
     }
@@ -1245,6 +1361,13 @@ final class VisionAI {
       return "Not sent. They said: \"\(answer)\". If that corrects the message or the person, call send_text again with the fix. Otherwise just say okay."
     }
 
+    // iPhone only lets an app send from the screen.
+    guard UIApplication.shared.applicationState == .active else {
+      waitingText = (person, message)
+      caption = "Waiting to send to \(person.name): \(message)"
+      return "Not sent yet: Lil Boom is not on screen. Tell them to open Lil Boom and tap Send that text."
+    }
+
     switch await deliver(to: person, message) {
     case true?:
       playChime()
@@ -1256,6 +1379,24 @@ final class VisionAI {
     default:
       caption = "Check Messages to see if it sent"
       return "Unknown whether it sent. Tell them to check Messages."
+    }
+  }
+
+  // The button for a text that was confirmed while another app was up.
+  func sendWaitingText() {
+    guard phase == .waiting, let draft = waitingText else { return }
+    waitingText = nil
+    phase = .confirming
+    actionTask = Task {
+      let sent = await self.deliver(to: draft.person, draft.message)
+      if Task.isCancelled { return }
+      if sent == true {
+        self.playChime()
+        self.caption = "Sent to \(draft.person.name): \(draft.message)"
+      } else {
+        self.caption = "Check Messages, it may not have sent"
+      }
+      self.waitForWakeWord()
     }
   }
 
@@ -1307,16 +1448,27 @@ final class VisionAI {
   }
 
   private func record() async {
-    if camera?.hasStream == false { await startCamera() }
+    if usesPhoneCamera {
+      await startCamera()
+      let began = Date()
+      while Date().timeIntervalSince(latestFrameAt) > 1, Date().timeIntervalSince(began) < 3, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+    } else if camera?.hasStream == false {
+      await startCamera()
+    }
     if Task.isCancelled { return }
-    guard camera?.hasStream == true else {
-      await announcer.say("I can't see through your glasses right now.")
+    let canSee = usesPhoneCamera ? Date().timeIntervalSince(latestFrameAt) < 2 : camera?.hasStream == true
+    guard canSee else {
+      await announcer.say(usesPhoneCamera
+        ? "Open Lil Boom to use the iPhone camera."
+        : "I can't see through your glasses right now.")
       if !Task.isCancelled { waitForWakeWord() }
       return
     }
     await announcer.say("Sure, I'm recording. Say done when you're finished.")
     if Task.isCancelled { return }
-    SnapRecorder.shared.start()
+    SnapRecorder.shared.start(phone: usesPhoneCamera)
     let asked = Date()
     while !SnapRecorder.shared.isRunning, Date().timeIntervalSince(asked) < 6, !Task.isCancelled {
       try? await Task.sleep(for: .milliseconds(50))
@@ -1410,6 +1562,14 @@ final class VisionAI {
 
   // Every camera frame passes through here.
   func newFrame(_ image: UIImage) {
+    guard !usesPhoneCamera else { return }
+    latestFrame = image
+    latestFrameAt = Date()
+  }
+
+  // The same, from the iPhone camera.
+  func newPhoneFrame(_ image: UIImage) {
+    guard usesPhoneCamera else { return }
     latestFrame = image
     latestFrameAt = Date()
   }
@@ -1420,7 +1580,7 @@ final class VisionAI {
     bestSharpness = -1
     hiResPhoto = nil
     photoAskedAt = Date()
-    photoPending = camera?.photoForAssistant() ?? false
+    photoPending = usesPhoneCamera ? false : camera?.photoForAssistant() ?? false
     takePicture()
   }
 
@@ -1524,14 +1684,25 @@ final class VoiceAudio {
 
   var isRunning: Bool { engine?.isRunning ?? false }
 
-  func start(feeding feed: SpeechFeed) throws {
+  // Other apps keep playing. With the glasses mic their sound drops to call quality;
+  // with the iPhone mic (TikTok mode) it stays normal.
+  static func configure(phoneMic: Bool, duck: Bool) throws {
+    var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
+    options.insert(phoneMic ? .allowBluetoothA2DP : .allowBluetoothHFP)
+    if duck { options.insert(.duckOthers) }
+    try AVAudioSession.sharedInstance().setCategory(
+      .playAndRecord, mode: phoneMic ? .default : .voiceChat, options: options)
+  }
+
+  func start(feeding feed: SpeechFeed, phoneMic: Bool, duck: Bool) throws {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
+    try Self.configure(phoneMic: phoneMic, duck: duck)
     try session.setActive(true)
     // Lets the wake word buzz work while the mic is open.
     try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-    if let glasses = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
-      try? session.setPreferredInput(glasses)
+    let mic: AVAudioSession.Port = phoneMic ? .builtInMic : .bluetoothHFP
+    if let input = session.availableInputs?.first(where: { $0.portType == mic }) {
+      try? session.setPreferredInput(input)
     }
 
     let engine = AVAudioEngine()
