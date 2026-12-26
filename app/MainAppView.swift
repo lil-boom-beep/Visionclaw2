@@ -82,6 +82,15 @@ struct VisionAIBar: View {
         .padding(10)
         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
       }
+      if ai.snapURL != nil, ai.phase == .waiting {
+        Button {
+          ai.sendSnapTapped()
+        } label: {
+          Label("Send last snap", systemImage: "paperplane.fill").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .tint(Color.yellow)
+      }
       HStack(spacing: 10) {
         Button {
           if ai.phase == .off { ai.start() } else { ai.stop() }
@@ -107,6 +116,14 @@ struct VisionAIBar: View {
         if ai.phase == .thinking || ai.phase == .speaking {
           action("Stop", icon: "stop.fill", color: .red) { ai.stopReply() }
         }
+        if ai.asking {
+          action("Yes", icon: "checkmark", color: .green) { ai.tap("yes") }
+          action("No", icon: "xmark", color: .red) { ai.tap("no") }
+        }
+        if ai.phase == .recording {
+          action("Done", icon: "checkmark", color: .green) { ai.finishSnap(cut: nil) }
+          action("Scrap", icon: "trash", color: .red) { ai.cancelSnap() }
+        }
         Button {
           showSettings = true
         } label: {
@@ -124,6 +141,7 @@ struct VisionAIBar: View {
     .frame(maxWidth: .infinity)
     .background(Color.black)
     .sheet(isPresented: $showSettings, onDismiss: { ai.settingsChanged() }) { VisionAISettings() }
+    .onOpenURL { ai.opened($0) }
   }
 
   private func action(
@@ -171,6 +189,8 @@ struct Orb: View {
     case .hearing: [.green, .mint]
     case .thinking: [.purple, .indigo]
     case .speaking: [.pink, .orange]
+    case .confirming: [.orange, .yellow]
+    case .recording: [.red, .orange]
     }
   }
 
@@ -181,6 +201,8 @@ struct Orb: View {
     case .hearing: "mic.fill"
     case .thinking: "sparkles"
     case .speaking: "speaker.wave.2.fill"
+    case .confirming: "paperplane.fill"
+    case .recording: "video.fill"
     }
   }
 
@@ -191,6 +213,8 @@ struct Orb: View {
     case .hearing: 6
     case .thinking: 3
     case .speaking: 8
+    case .confirming: 3
+    case .recording: 5
     }
   }
 
@@ -201,6 +225,8 @@ struct Orb: View {
     case .hearing: 90
     case .thinking: 360
     case .speaking: 120
+    case .confirming: 60
+    case .recording: 60
     }
   }
 }
@@ -212,6 +238,8 @@ struct VisionAISettings: View {
   @AppStorage("conversation") private var conversation = true
   @AppStorage("micBeep") private var micBeep = true
   @AppStorage("micBeepLevel") private var micBeepLevel = 0.03
+  @AppStorage("greetBack") private var greetBack = true
+  @AppStorage("autoSend") private var autoSend = false
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -235,6 +263,13 @@ struct VisionAISettings: View {
         }
         Section("Conversation") {
           Toggle("Keep listening after answers", isOn: $conversation)
+          Toggle("Say hi back", isOn: $greetBack)
+        }
+        Section("Texting") {
+          Toggle("Send by itself (needs shortcut)", isOn: $autoSend)
+          Text(autoSend
+            ? "Uses your shortcut named \"Lil Boom Text\". Keep the phone unlocked with Lil Boom open."
+            : "The text opens filled in and you tap send.")
         }
         Section("Mic beep") {
           Toggle("Soft beep every 5 seconds", isOn: $micBeep)
@@ -252,6 +287,8 @@ struct VisionAISettings: View {
           Text("Look at something, say your wake word, and ask. Stop talking and it answers.")
           Text("Then just keep talking. Say \"stop\" or \"goodbye\" to end, or stay quiet for 10 seconds.")
           Text("A chime means it started listening. The soft beep means the mic is on.")
+          Text("\"Text Tony get on the game\": it reads it back and waits 5 seconds. Say \"no\" or a correction to hold it.")
+          Text("\"Snap this\": it records until you say \"done\". You tap the last step in Snapchat.")
           Text("Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.")
         }
       }
@@ -270,7 +307,7 @@ struct VisionAISettings: View {
 final class VisionAI {
   static let shared = VisionAI()
 
-  enum Phase { case off, waiting, hearing, thinking, speaking }
+  enum Phase { case off, waiting, hearing, thinking, speaking, confirming, recording }
 
   private(set) var phase = Phase.off
   private(set) var status = "Tap Start to wake it up"
@@ -278,6 +315,8 @@ final class VisionAI {
   private(set) var sentPhoto: UIImage?
   private(set) var cameraLive = false
   private(set) var waitingForFollowUp = false
+  private(set) var asking = false
+  private(set) var snapURL: URL?
 
   var isOn: Bool { phase != .off }
 
@@ -326,12 +365,46 @@ final class VisionAI {
   @ObservationIgnored private var photoPending = false
   @ObservationIgnored private var beepedAt = Date.distantPast
 
+  // Texting, recording and saying hi.
+  @ObservationIgnored private let announcer = Announcer()
+  @ObservationIgnored private let messageSheet = MessageSheet()
+  @ObservationIgnored private var actionTask: Task<Void, Never>?
+  @ObservationIgnored private var answerOpen = false
+  @ObservationIgnored private var answerWords = ""
+  @ObservationIgnored private var tapped: String?
+  @ObservationIgnored private var shortcutResult: Bool?
+  @ObservationIgnored private var acted = false
+  @ObservationIgnored private var mayGreet = false
+  @ObservationIgnored private var greeting = false
+  @ObservationIgnored private var recordingStartedAt = Date()
+  @ObservationIgnored private var doneHeardAt: Date?
+
   // Tried in order, so one retired model or setting does not break the app.
-  private static let configs: [(model: String, search: Bool, sharp: Bool)] = [
-    ("models/gemini-3.8-live", true, true),
-    ("models/gemini-3.8-live", true, false),
-    ("models/gemini-2.5-flash-native-audio-preview-12-2025", true, false),
-    ("models/gemini-3.8-live", false, false),
+  private static let configs: [(model: String, search: Bool, sharp: Bool, actions: Bool)] = [
+    ("models/gemini-3.8-live", true, true, true),
+    ("models/gemini-3.8-live", true, false, true),
+    ("models/gemini-2.5-flash-native-audio-preview-12-2025", true, false, true),
+    ("models/gemini-3.8-live", false, false, true),
+    ("models/gemini-3.8-live", false, false, false),
+  ]
+
+  private static let textTool: [String: Any] = [
+    "name": "send_text",
+    "behavior": "BLOCKING",
+    "description": "Send a text message from their iPhone. The app reads it back and waits 5 seconds by itself, so call this right away without asking them to confirm.",
+    "parameters": [
+      "type": "OBJECT",
+      "properties": [
+        "contact": ["type": "STRING", "description": "The person's name as saved in their contacts, for example Tony, or a phone number."],
+        "message": ["type": "STRING", "description": "The exact words to send, in their own slang. Do not fix or reword them."],
+      ],
+      "required": ["contact", "message"],
+    ],
+  ]
+
+  private static let yeses: Set<String> = [
+    "yes", "yeah", "yea", "yep", "yup", "yessir", "yes sir", "send", "send it", "yes send it",
+    "yeah send it", "do it", "yes do it", "go ahead", "sure", "ok", "okay", "bet", "for sure",
   ]
 
   // Saying just one of these ends the conversation.
@@ -362,7 +435,9 @@ final class VisionAI {
     var text = "You are \(wakeWord), a voice assistant in someone's Ray-Ban Meta glasses. "
     text += "The picture is what they are looking at right now. Answer in one to three short sentences. "
     text += "If they ask about a product, name it, and use Google Search for where to buy it and the price. "
-    text += "If you cannot tell from the picture, say so."
+    text += "If you cannot tell from the picture, say so. "
+    text += "If they only greet you or say your name, greet them back in a few casual words, like 'Wassup king' or 'Yo, what's going on'. "
+    text += "When they ask you to text someone, call send_text right away with their exact words. Never say a text was sent unless the tool says it was."
     let extra = (UserDefaults.standard.string(forKey: "extraInstructions") ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     if !extra.isEmpty { text += " Also: \(extra)" }
@@ -417,6 +492,10 @@ final class VisionAI {
       shutDown("Allow Microphone and Speech Recognition for this app in iPhone Settings")
       return
     }
+    // Ask up front, so no pop-up appears in the middle of a text or a recording.
+    _ = await PhoneBook.allowed()
+    _ = await CameraRoll.allowed()
+    guard mine == generation else { return }
     do {
       try startAudio()
     } catch {
@@ -450,6 +529,12 @@ final class VisionAI {
     waitingForFollowUp = false
     hiResPhoto = nil
     photoPending = false
+    actionTask?.cancel()
+    actionTask = nil
+    announcer.hush()
+    SnapRecorder.shared.cancel()
+    asking = false
+    answerOpen = false
     ticker?.cancel()
     ticker = nil
     cancelExchange()
@@ -516,7 +601,12 @@ final class VisionAI {
       let silent = Date().timeIntervalSince(changedAt)
       let total = Date().timeIntervalSince(heardAt)
       if question.isEmpty {
-        if total > (followUp ? 10 : 7) { cancelQuestion() }
+        let sayHi = UserDefaults.standard.object(forKey: "greetBack") as? Bool ?? true
+        if mayGreet, sayHi, total > 1.6 {
+          greet()
+        } else if total > (followUp ? 10 : 7) {
+          cancelQuestion()
+        }
       } else if silent > 1.6 || total > 20 {
         finishQuestion()
       }
@@ -531,6 +621,16 @@ final class VisionAI {
       } else if Date() > playbackEndsAt.addingTimeInterval(12) {
         giveUp("Lost the connection. Try again.")
       }
+    case .confirming:
+      break
+    case .recording:
+      let elapsed = Date().timeIntervalSince(recordingStartedAt)
+      if let done = doneHeardAt, Date().timeIntervalSince(done) > 0.8 {
+        // Cut from just before the word "done".
+        finishSnap(cut: done.addingTimeInterval(-0.9))
+      } else if elapsed > 60 || SnapRecorder.shared.quietFor > 4 {
+        finishSnap(cut: nil)
+      }
     }
   }
 
@@ -541,7 +641,7 @@ final class VisionAI {
 
   // A quiet reminder that the mic is on.
   private func micBeep() {
-    if phase == .speaking {
+    if phase == .speaking || phase == .confirming || phase == .recording {
       beepedAt = Date()
       return
     }
@@ -577,7 +677,7 @@ final class VisionAI {
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.shouldReportPartialResults = true
     request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-    request.contextualStrings = [wakeWord, "stop"]
+    request.contextualStrings = [wakeWord, "stop", "done", "snap this"]
     feed.replace(with: request)
     recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
       let text = result?.bestTranscription.formattedString
@@ -605,6 +705,7 @@ final class VisionAI {
     case .waiting:
       if let after = afterWakeWord(text) {
         startQuestion()
+        mayGreet = true
         wakeEnd = words.count - Self.words(after).count
         update(after)
       }
@@ -635,6 +736,20 @@ final class VisionAI {
         update(after)
       } else if words.contains("stop"), !Self.words(reply).contains("stop") {
         stopReply()
+      }
+    case .confirming:
+      guard answerOpen else { return }
+      let said = words.joined(separator: " ")
+      if said != answerWords {
+        answerWords = said
+        changedAt = Date()
+      }
+    case .recording:
+      // "done" ends it, if nothing else is said right after.
+      if words.last != "done" {
+        doneHeardAt = nil
+      } else if doneHeardAt == nil || words.count > previous.count {
+        doneHeardAt = Date()
       }
     }
   }
@@ -719,6 +834,8 @@ final class VisionAI {
       waitingForFollowUp = true
       heardAt = Date()
       listenAgain()
+    } else if Self.wantsSnap(Self.words(question)) {
+      startSnap()
     } else {
       ask()
     }
@@ -741,11 +858,13 @@ final class VisionAI {
 
   private func afterReply() {
     let keepTalking = UserDefaults.standard.object(forKey: "conversation") as? Bool ?? true
-    if keepTalking { startFollowUp() } else { waitForWakeWord() }
+    if keepTalking || greeting { startFollowUp() } else { waitForWakeWord() }
   }
 
   // Keeps the conversation going without the wake word.
   private func startFollowUp() {
+    mayGreet = false
+    greeting = false
     phase = .hearing
     followUp = true
     waitingForFollowUp = true
@@ -759,6 +878,10 @@ final class VisionAI {
 
   private func waitForWakeWord() {
     phase = .waiting
+    asking = false
+    answerOpen = false
+    mayGreet = false
+    greeting = false
     followUp = false
     waitingForFollowUp = false
     status = "Say \"\(wakeWord)\""
@@ -771,6 +894,8 @@ final class VisionAI {
     phase = .hearing
     followUp = false
     maybeEcho = false
+    mayGreet = false
+    greeting = false
     waitingForFollowUp = false
     status = "Listening..."
     question = ""
@@ -796,8 +921,24 @@ final class VisionAI {
     reply = ""
     replyDone = false
     askedAt = Date()
+    audio?.gotIt()
+    beepedAt = Date()
     listenAgain()
     exchangeTask = Task { await self.answer(text) }
+  }
+
+  // Only the wake word was said: say hi back, then listen.
+  private func greet() {
+    mayGreet = false
+    greeting = true
+    phase = .thinking
+    status = "Saying hi..."
+    reply = ""
+    replyDone = false
+    askedAt = Date()
+    listenAgain()
+    let hello = "Yo \(wakeWord)!"
+    exchangeTask = Task { await self.answer(hello, pictures: false) }
   }
 
   private func interrupt() {
@@ -818,22 +959,26 @@ final class VisionAI {
     socket = nil
   }
 
-  private func answer(_ text: String) async {
+  private func answer(_ text: String, pictures: Bool = true) async {
     // The real photo takes about a second to arrive from the glasses.
-    while !Task.isCancelled, photoPending, Date().timeIntervalSince(photoAskedAt) < 2.5 {
+    while !Task.isCancelled, pictures, photoPending, Date().timeIntervalSince(photoAskedAt) < 2.5 {
       try? await Task.sleep(for: .milliseconds(100))
     }
     if Task.isCancelled { return }
-    let photo = hiResPhoto ?? bestFrame
+    let photo = pictures ? hiResPhoto ?? bestFrame : nil
     sentPhoto = photo
-    if photo == nil { status = "Thinking... (no camera picture)" }
+    if pictures, photo == nil { status = "Thinking... (no camera picture)" }
     let jpeg = photo.map { Self.jpeg($0) }
 
+    acted = false
     var problem = "no reply"
-    for _ in 0..<5 {
+    for _ in 0..<Self.configs.count {
       if Task.isCancelled { return }
       // A connection left idle for a long time is usually dead, so start a new one.
-      if socket != nil, Date().timeIntervalSince(lastExchangeAt) > 240 { closeSocket() }
+      if socket != nil, Date().timeIntervalSince(lastExchangeAt) > 240 {
+        closeSocket()
+        configIndex = 0
+      }
       let reused = socket != nil
       usingOldSocket = reused
       reply = ""
@@ -845,6 +990,12 @@ final class VisionAI {
         let serverReason = socket?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         problem = serverReason.isEmpty ? error.localizedDescription : serverReason
         closeSocket()
+        // Never ask again once a text was handled, or it could be sent twice.
+        if acted {
+          replyDone = true
+          waitForWakeWord()
+          return
+        }
         if phase == .speaking {
           replyDone = true
           return
@@ -868,11 +1019,37 @@ final class VisionAI {
     try await ws.send(.string(Self.json(["realtimeInput": ["text": text]])))
 
     var gotSomething = false
+    var spokeAfterTool = true
     var serverIsClosing = false
     while true {
       let message = try await Self.receive(ws)
       try Task.checkCancellation()
       if message["goAway"] != nil { serverIsClosing = true }
+      if let call = message["toolCall"] as? [String: Any],
+        let requests = call["functionCalls"] as? [[String: Any]]
+      {
+        var answers: [[String: Any]] = []
+        for request in requests {
+          let name = request["name"] as? String ?? ""
+          var result = "That is not available."
+          if name == "send_text" {
+            acted = true
+            result = await sendText(request["args"] as? [String: Any] ?? [:])
+          }
+          try Task.checkCancellation()
+          answers.append(["id": request["id"] as? String ?? "", "name": name, "response": ["result": result]])
+        }
+        asking = false
+        phase = .thinking
+        status = "Thinking..."
+        reply = ""
+        askedAt = Date()
+        try await ws.send(.string(Self.json(["toolResponse": ["functionResponses": answers]])))
+        // What it says after an action can be tiny or nothing at all.
+        gotSomething = true
+        spokeAfterTool = false
+        continue
+      }
       guard let content = message["serverContent"] as? [String: Any] else { continue }
       if let turn = content["modelTurn"] as? [String: Any],
         let parts = turn["parts"] as? [[String: Any]]
@@ -884,6 +1061,7 @@ final class VisionAI {
           {
             play(pcm)
             gotSomething = true
+            spokeAfterTool = true
           }
         }
       }
@@ -898,10 +1076,15 @@ final class VisionAI {
     }
     replyDone = true
     lastExchangeAt = Date()
-    if serverIsClosing { closeSocket() }
+    // With no closing words there may be leftovers, so do not reuse the connection.
+    if serverIsClosing || !spokeAfterTool { closeSocket() }
     if phase == .thinking {
-      waitForWakeWord()
-      status = "Got a text answer with no sound"
+      if acted {
+        afterReply()
+      } else {
+        waitForWakeWord()
+        status = "Got a text answer with no sound"
+      }
     }
   }
 
@@ -927,9 +1110,10 @@ final class VisionAI {
       "outputAudioTranscription": [String: Any](),
       "contextWindowCompression": ["slidingWindow": [String: Any]()],
     ]
-    if config.search {
-      settings["tools"] = [["googleSearch": [String: Any]()]]
-    }
+    var tools: [[String: Any]] = []
+    if config.search { tools.append(["googleSearch": [String: Any]()]) }
+    if config.actions { tools.append(["functionDeclarations": [Self.textTool]]) }
+    if !tools.isEmpty { settings["tools"] = tools }
     try await ws.send(.string(Self.json(["setup": settings])))
     var ready = false
     while !ready {
@@ -977,6 +1161,248 @@ final class VisionAI {
       SFSpeechRecognizer.requestAuthorization { @Sendable status in
         continuation.resume(returning: status == .authorized)
       }
+    }
+  }
+
+  // MARK: Asking yes or no
+
+  // The Yes and No buttons.
+  func tap(_ word: String) {
+    tapped = word
+  }
+
+  // Says something, then waits for a spoken or tapped reply. Nil means they stayed quiet.
+  private func askUser(_ prompt: String, wait: Double, countdown: Bool) async -> String? {
+    phase = .confirming
+    asking = true
+    answerOpen = false
+    tapped = nil
+    status = prompt
+    await announcer.say(prompt)
+    if Task.isCancelled { return "no" }
+    defer {
+      answerOpen = false
+      asking = false
+    }
+    if let tapped { return tapped }
+    playChime()
+    answerWords = ""
+    answerOpen = true
+    changedAt = Date()
+    listenAgain()
+    let began = Date()
+    while !Task.isCancelled {
+      if let tapped { return tapped }
+      if answerWords.isEmpty {
+        let left = wait - Date().timeIntervalSince(began)
+        if left <= 0 { return nil }
+        status = countdown ? "Sending in \(Int(left.rounded(.up)))... say \"no\" to hold it" : prompt
+      } else if Date().timeIntervalSince(changedAt) > (Self.yeses.contains(answerWords) ? 0.7 : 1.4) {
+        return answerWords
+      }
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    return "no"
+  }
+
+  // MARK: Texting
+
+  // Returns what to tell the AI happened.
+  private func sendText(_ arguments: [String: Any]) async -> String {
+    let who = (arguments["contact"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = (arguments["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    // Let anything it is already saying finish first.
+    while Date() < playbackEndsAt, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    if Task.isCancelled { return "Not sent: cancelled." }
+    phase = .confirming
+    status = "Getting that text ready"
+    guard !who.isEmpty, !message.isEmpty else { return "Not sent. Ask who it is for and what to say." }
+    guard UIApplication.shared.applicationState == .active else {
+      return "Not sent: the phone is locked or Lil Boom is not on screen. Tell them to open Lil Boom and ask again."
+    }
+    guard await PhoneBook.allowed() else {
+      return "Not sent: Lil Boom cannot see their contacts. Tell them to allow it in iPhone Settings."
+    }
+    let people = PhoneBook.find(who)
+    guard let person = people.first else {
+      return "Not sent: no contact called \(who). Ask for the name as it is saved."
+    }
+    if people.count > 1 {
+      let names = people.prefix(4).map(\.name).joined(separator: ", ")
+      return "Not sent: several contacts match \(who): \(names). Ask which one, then call send_text with the full name."
+    }
+
+    sentPhoto = nil
+    caption = "To \(person.name): \(message)"
+    let answer = await askUser("Sure, texting \(person.name): \(message)", wait: 5, countdown: true)
+    if Task.isCancelled { return "Not sent: cancelled." }
+    // Silence or a clear yes sends it. Anything else holds it.
+    if let answer, !Self.yeses.contains(answer) {
+      audio?.lowTone()
+      caption = "Not sent"
+      return "Not sent. They said: \"\(answer)\". If that corrects the message or the person, call send_text again with the fix. Otherwise just say okay."
+    }
+
+    switch await deliver(to: person, message) {
+    case true?:
+      playChime()
+      caption = "Sent to \(person.name): \(message)"
+      return "Sent. Reply with only the word: Sent."
+    case false?:
+      caption = "Not sent"
+      return "Not sent: they closed it or the shortcut failed. Tell them in a few words."
+    default:
+      caption = "Check Messages to see if it sent"
+      return "Unknown whether it sent. Tell them to check Messages."
+    }
+  }
+
+  // True if it sent, false if not, nil if there is no way to tell.
+  private func deliver(to person: Person, _ message: String) async -> Bool? {
+    guard UIApplication.shared.applicationState == .active else { return false }
+    guard UserDefaults.standard.bool(forKey: "autoSend") else {
+      status = "Tap the send arrow"
+      return await messageSheet.send(to: person.number, message: message)
+    }
+    guard let url = TextShortcut.url(to: person.number, message: message) else { return false }
+    status = "Sending..."
+    shortcutResult = nil
+    guard await UIApplication.shared.open(url, options: [:]) else { return false }
+    let began = Date()
+    while shortcutResult == nil, Date().timeIntervalSince(began) < 15, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    return shortcutResult
+  }
+
+  // The shortcut reports back through our app link.
+  func opened(_ url: URL) {
+    guard url.scheme == "cameraaccess", url.host == "lilboom" else { return }
+    shortcutResult = url.query?.contains("sent=1") == true
+  }
+
+  // MARK: Snaps
+
+  private static func wantsSnap(_ words: [String]) -> Bool {
+    guard words.count <= 8 else { return false }
+    let said = " " + words.joined(separator: " ") + " "
+    return [
+      " snap this ", " snap dis ", " snap that ", " snap these ", " snap it ", " send a snap ",
+      " take a snap ", " snapchat this ", " record this ", " record that ", " take a video ",
+      " start recording ",
+    ].contains { said.contains($0) }
+  }
+
+  private func startSnap() {
+    followUp = false
+    waitingForFollowUp = false
+    phase = .confirming
+    status = "Getting ready to record"
+    sentPhoto = nil
+    audio?.gotIt()
+    beepedAt = Date()
+    actionTask = Task { await self.record() }
+  }
+
+  private func record() async {
+    if camera?.hasStream == false { await startCamera() }
+    if Task.isCancelled { return }
+    guard camera?.hasStream == true else {
+      await announcer.say("I can't see through your glasses right now.")
+      if !Task.isCancelled { waitForWakeWord() }
+      return
+    }
+    await announcer.say("Sure, I'm recording. Say done when you're finished.")
+    if Task.isCancelled { return }
+    SnapRecorder.shared.start()
+    let asked = Date()
+    while !SnapRecorder.shared.isRunning, Date().timeIntervalSince(asked) < 6, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    if Task.isCancelled { return }
+    guard SnapRecorder.shared.isRunning else {
+      SnapRecorder.shared.cancel()
+      await announcer.say("The camera didn't start recording. Try again.")
+      if !Task.isCancelled { waitForWakeWord() }
+      return
+    }
+    // The chime means it really is recording now.
+    playChime()
+    recordingStartedAt = Date()
+    doneHeardAt = nil
+    phase = .recording
+    status = "Recording. Say \"done\" to stop."
+    caption = ""
+    listenAgain()
+  }
+
+  func finishSnap(cut: Date?) {
+    guard phase == .recording else { return }
+    phase = .confirming
+    status = "Saving..."
+    doneHeardAt = nil
+    playChime()
+    actionTask = Task { await self.saveSnap(cut: cut) }
+  }
+
+  func cancelSnap() {
+    guard phase == .recording else { return }
+    SnapRecorder.shared.cancel()
+    audio?.lowTone()
+    waitForWakeWord()
+  }
+
+  private func saveSnap(cut: Date?) async {
+    let url = await SnapRecorder.shared.finish(cut: cut)
+    if Task.isCancelled { return }
+    guard let url else {
+      await announcer.say("That didn't record. Try again.")
+      if !Task.isCancelled { waitForWakeWord() }
+      return
+    }
+    let saved = await CameraRoll.save(url)
+    if Task.isCancelled { return }
+    snapURL = url
+    caption = saved ? "Snap saved to your Photos" : "Snap recorded, but Photos is not allowed"
+    let answer = await askUser("Got it. Send it to your streaks?", wait: 8, countdown: false)
+    if Task.isCancelled { return }
+    // A looser yes is fine here, because nothing sends without their taps.
+    let words = Self.words(answer ?? "")
+    if let first = words.first, ["yes", "yeah", "yea", "yep", "yup", "yessir", "send", "sure", "bet", "ok", "okay", "do"].contains(first),
+      !words.contains(where: { ["no", "not", "nah", "dont"].contains($0) })
+    {
+      await shareSnap()
+    } else {
+      audio?.lowTone()
+      await announcer.say(saved ? "Okay. It's in your Photos." : "Okay.")
+    }
+    if !Task.isCancelled { waitForWakeWord() }
+  }
+
+  // Snapchat does not let other apps pick friends or press send, so they finish it there.
+  private func shareSnap() async {
+    guard let url = snapURL else { return }
+    guard UIApplication.shared.applicationState == .active else {
+      await announcer.say("Open Lil Boom on your phone and tap Send last snap.")
+      return
+    }
+    status = "Pick Snapchat, then your streaks"
+    await announcer.say("Tap Snapchat, then your streak shortcut.")
+    if Task.isCancelled { return }
+    if await CameraRoll.share(url) {
+      playChime()
+      snapURL = nil
+    }
+  }
+
+  func sendSnapTapped() {
+    guard phase == .waiting, snapURL != nil else { return }
+    phase = .confirming
+    actionTask = Task {
+      await self.shareSnap()
+      if !Task.isCancelled { self.waitForWakeWord() }
     }
   }
 
@@ -1081,6 +1507,7 @@ final class SpeechFeed: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     request?.append(buffer)
+    SnapRecorder.shared.appendSound(buffer)
   }
 }
 
@@ -1147,6 +1574,11 @@ final class VoiceAudio {
   func chime() {
     note(660, seconds: 0.07)
     note(990, seconds: 0.09)
+  }
+
+  // One note: it took what you said.
+  func gotIt() {
+    note(1175, seconds: 0.08)
   }
 
   // A short, quiet blip: the mic is on.

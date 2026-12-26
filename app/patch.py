@@ -23,6 +23,8 @@ def swap(path, old, new, times=1):
 
 # Our screen and assistant.
 shutil.copy(ours / "MainAppView.swift", "CameraAccess/Views/MainAppView.swift")
+# The project picks up new files in its folders by itself.
+shutil.copy(ours / "Actions.swift", "CameraAccess/Views/Actions.swift")
 
 # Settings iOS reads from the app.
 plist = pathlib.Path("CameraAccess/Info.plist")
@@ -36,6 +38,8 @@ info["UISupportedExternalAccessoryProtocols"] = ["com.meta.ar.wearable"]
 info["CFBundleDisplayName"] = "Lil Boom"
 info["NSMicrophoneUsageDescription"] = "Lets you talk to the AI."
 info["NSSpeechRecognitionUsageDescription"] = "Listens for your wake word and question."
+info["NSContactsUsageDescription"] = "Finds who you want to text."
+info["NSPhotoLibraryAddUsageDescription"] = "Saves the videos you record."
 plist.write_bytes(plistlib.dumps(info))
 
 view_model = "CameraAccess/ViewModels/CameraViewModel.swift"
@@ -47,6 +51,11 @@ swap(view_model,
 swap(view_model,
      "    guard hasSession, hasStream, sessionState != .stopping else { return }\n",
      "    guard !VisionAI.shared.isOn, hasSession, hasStream, sessionState != .stopping else { return }\n")
+
+# Hand compressed frames to the snap recorder.
+swap(view_model,
+     "      self.appendVideoFrame(frame)\n",
+     "      self.appendVideoFrame(frame)\n      SnapRecorder.shared.appendVideo(frame.sampleBuffer)\n")
 
 # Better picture: the biggest video size, at a frame rate that keeps each frame clean.
 swap(view_model,

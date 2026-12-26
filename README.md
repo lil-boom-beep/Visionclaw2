@@ -29,4 +29,20 @@ After each answer it keeps listening, so just keep talking. Say **"stop"** or **
 
 A chime means it started listening. A soft beep every 5 seconds means the mic is on; change or turn it off under the gear.
 
+## Texting
+Say **"Lil Boom, text Tony get on the game"**. It reads it back and waits 5 seconds. Say **"no"** or a correction to hold it.
+
+Out of the box the message opens filled in and you tap send. To make it send by itself, create this shortcut once in Apple's **Shortcuts** app:
+
+1. New shortcut, named exactly **Lil Boom Text**.
+2. Add **Get Dictionary from Input**.
+3. Add **Get Dictionary Value**: key **to**, in **Dictionary**.
+4. Add **Get Dictionary Value**: key **message**, in **Dictionary** (the one from step 2).
+5. Add **Send Message**: the message is the value from step 4, the recipient is the value from step 3. Turn **Show When Run** off.
+
+Then in Lil Boom: gear, **Send by itself**. The phone has to be unlocked with Lil Boom open. The first time, choose **Always Allow** if Shortcuts asks.
+
+## Snaps
+Say **"Lil Boom, snap this"**, wait for the chime, and say **"done"** to stop (60 seconds at most). The video is saved to Photos. Snapchat does not let other apps choose friends or press send, so you tap Snapchat and your streak shortcut yourself. If Snapchat is not in the share list, open Snapchat and pick the video from your Camera Roll.
+
 Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.
