@@ -48,6 +48,32 @@ swap(view_model,
      "    guard hasSession, hasStream, sessionState != .stopping else { return }\n",
      "    guard !VisionAI.shared.isOn, hasSession, hasStream, sessionState != .stopping else { return }\n")
 
+# Better picture: the biggest video size, at a frame rate that keeps each frame clean.
+swap(view_model,
+     "      resolution: StreamingResolution.low,\n      frameRate: 24\n",
+     "      resolution: StreamingResolution.high,\n      frameRate: 15\n")
+# Let the assistant take a real photo while the video keeps running.
+swap(view_model,
+     "  func capturePhoto() {\n",
+     "  func photoForAssistant() -> Bool {\n"
+     "    guard isStreaming, !isCapturingPhoto else { return false }\n"
+     "    return camera?.stream.capturePhoto(format: .jpeg) ?? false\n"
+     "  }\n\n"
+     "  func capturePhoto() {\n")
+# The assistant's photo goes to the assistant, not to the on-screen preview.
+swap(view_model,
+     "  private func handlePhotoData(_ data: PhotoData) {\n",
+     "  private func handlePhotoData(_ data: PhotoData) {\n"
+     "    if !isCapturingPhoto, let image = UIImage(data: data.data) {\n"
+     "      VisionAI.shared.gotPhoto(image)\n"
+     "      return\n"
+     "    }\n")
+# A missed assistant photo is not worth a pop-up; a video frame is used instead.
+swap(view_model,
+     "  private func handleStreamError(_ error: StreamError) {\n",
+     "  private func handleStreamError(_ error: StreamError) {\n"
+     "    if VisionAI.shared.isOn, !isCapturingPhoto, error == .photoCaptureFailed { return }\n")
+
 swap("CameraAccess/Views/CameraView.swift",
      "    .navigationBarHidden(true)\n",
      "    .navigationBarHidden(true)\n    .onAppear { VisionAI.shared.attach(viewModel) }\n")

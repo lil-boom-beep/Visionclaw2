@@ -25,4 +25,6 @@ A glasses firmware update can switch Developer Mode back off.
 3. Tap **Start Lil Boom** and allow mic, speech and camera.
 4. Say: **"Lil Boom, what is this?"**
 
-Say **"stop"** to cut off an answer. Each question sends your words and one photo to Google.
+After each answer it keeps listening, so just keep talking. Say **"stop"** or **"goodbye"** to end, or stay quiet for about 10 seconds. You can turn this off under the gear.
+
+Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.

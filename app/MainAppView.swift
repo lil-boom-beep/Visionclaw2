@@ -98,7 +98,11 @@ struct VisionAIBar: View {
           action("Ask", icon: "mic.fill", color: .blue) { ai.askNow() }
         }
         if ai.phase == .hearing {
-          action("Send", icon: "arrow.up", color: .green) { ai.finishQuestion() }
+          if ai.waitingForFollowUp {
+            action("End", icon: "xmark", color: .orange) { ai.cancelQuestion() }
+          } else {
+            action("Send", icon: "arrow.up", color: .green) { ai.finishQuestion() }
+          }
         }
         if ai.phase == .thinking || ai.phase == .speaking {
           action("Stop", icon: "stop.fill", color: .red) { ai.stopReply() }
@@ -205,6 +209,7 @@ struct VisionAISettings: View {
   @AppStorage("geminiKey") private var key = ""
   @AppStorage("wakeWord") private var wakeWord = "Lil Boom"
   @AppStorage("extraInstructions") private var extra = ""
+  @AppStorage("conversation") private var conversation = true
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -226,10 +231,13 @@ struct VisionAISettings: View {
         Section("How should it talk? (optional)") {
           TextField("Example: short and blunt", text: $extra, axis: .vertical)
         }
+        Section("Conversation") {
+          Toggle("Keep listening after answers", isOn: $conversation)
+        }
         Section("How to use it") {
-          Text("Look at something, say your wake word, ask your question, then stop talking.")
-          Text("Say \"stop\" to cut off an answer.")
-          Text("Each question sends your words and one photo to Google to get the answer.")
+          Text("Look at something, say your wake word, and ask. Stop talking and it answers.")
+          Text("Then just keep talking. Say \"stop\" or \"goodbye\" to end, or stay quiet for 10 seconds.")
+          Text("Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.")
         }
       }
       .navigationTitle("Settings")
@@ -254,6 +262,7 @@ final class VisionAI {
   private(set) var caption = ""
   private(set) var sentPhoto: UIImage?
   private(set) var cameraLive = false
+  private(set) var waitingForFollowUp = false
 
   var isOn: Bool { phase != .off }
 
@@ -276,6 +285,8 @@ final class VisionAI {
   @ObservationIgnored private var carried = ""
   @ObservationIgnored private var lastWords: [String] = []
   @ObservationIgnored private var wakeEnd = 0
+  @ObservationIgnored private var followUp = false
+  @ObservationIgnored private var maybeEcho = false
 
   @ObservationIgnored private var question = ""
   @ObservationIgnored private var heardAt = Date()
@@ -295,12 +306,24 @@ final class VisionAI {
   @ObservationIgnored private var latestFrameAt = Date.distantPast
   @ObservationIgnored private var bestFrame: UIImage?
   @ObservationIgnored private var bestSharpness = -1.0
+  @ObservationIgnored private var hiResPhoto: UIImage?
+  @ObservationIgnored private var photoAskedAt = Date.distantPast
+  @ObservationIgnored private var photoPending = false
 
   // Tried in order, so one retired model or setting does not break the app.
-  private static let configs: [(model: String, search: Bool)] = [
-    ("models/gemini-3.8-live", true),
-    ("models/gemini-2.5-flash-native-audio-preview-12-2025", true),
-    ("models/gemini-3.8-live", false),
+  private static let configs: [(model: String, search: Bool, sharp: Bool)] = [
+    ("models/gemini-3.8-live", true, true),
+    ("models/gemini-3.8-live", true, false),
+    ("models/gemini-2.5-flash-native-audio-preview-12-2025", true, false),
+    ("models/gemini-3.8-live", false, false),
+  ]
+
+  // Saying just one of these ends the conversation.
+  private static let endings: Set<String> = [
+    "stop", "cancel", "never mind", "nevermind", "bye", "goodbye", "thanks", "thank you",
+    "no thanks", "okay thanks", "ok thanks", "thats all", "thats it", "im done",
+    "no thank you", "okay thank you", "ok thank you", "thank you so much", "im good", "no im good",
+    "stop talking", "stop listening",
   ]
 
   private static let endpoint =
@@ -406,6 +429,10 @@ final class VisionAI {
     caption = ""
     sentPhoto = nil
     cameraLive = false
+    followUp = false
+    waitingForFollowUp = false
+    hiResPhoto = nil
+    photoPending = false
     ticker?.cancel()
     ticker = nil
     cancelExchange()
@@ -470,7 +497,7 @@ final class VisionAI {
       let silent = Date().timeIntervalSince(changedAt)
       let total = Date().timeIntervalSince(heardAt)
       if question.isEmpty {
-        if total > 7 { cancelQuestion() }
+        if total > (followUp ? 10 : 7) { cancelQuestion() }
       } else if silent > 1.6 || total > 20 {
         finishQuestion()
       }
@@ -481,7 +508,7 @@ final class VisionAI {
       }
     case .speaking:
       if replyDone {
-        if Date() > playbackEndsAt.addingTimeInterval(0.5) { waitForWakeWord() }
+        if Date() > playbackEndsAt.addingTimeInterval(0.5) { afterReply() }
       } else if Date() > playbackEndsAt.addingTimeInterval(12) {
         giveUp("Lost the connection. Try again.")
       }
@@ -554,6 +581,7 @@ final class VisionAI {
         wholeTranscript = true
       }
       if let after {
+        if waitingForFollowUp, after.isEmpty { heardAt = Date() }
         wakeEnd = words.count - Self.words(after).count
         update(after)
       } else if wholeTranscript {
@@ -615,6 +643,15 @@ final class VisionAI {
 
   private func update(_ new: String) {
     guard new != question else { return }
+    if waitingForFollowUp, !new.isEmpty {
+      // They started a follow-up: new pictures for it.
+      // Words that arrive the instant the mic reopens may be the end of its own answer.
+      maybeEcho = Date().timeIntervalSince(heardAt) < 1.5
+      waitingForFollowUp = false
+      heardAt = Date()
+      sentPhoto = nil
+      startPictures()
+    }
     question = new
     caption = new
     changedAt = Date()
@@ -633,8 +670,18 @@ final class VisionAI {
   func finishQuestion() {
     guard phase == .hearing, !question.isEmpty else { return }
     let spoken = Self.words(question).joined(separator: " ")
-    if ["stop", "cancel", "never mind", "nevermind"].contains(spoken) {
+    if Self.endings.contains(spoken) {
       cancelQuestion()
+    } else if maybeEcho, spoken.split(separator: " ").count >= 2,
+      Self.words(reply).joined(separator: " ").hasSuffix(spoken)
+    {
+      // That was its own voice coming back through the mic.
+      question = ""
+      caption = reply
+      maybeEcho = false
+      waitingForFollowUp = true
+      heardAt = Date()
+      listenAgain()
     } else {
       ask()
     }
@@ -647,15 +694,36 @@ final class VisionAI {
     waitForWakeWord()
   }
 
-  private func cancelQuestion() {
+  // Back to sleep until the wake word.
+  func cancelQuestion() {
     guard phase == .hearing else { return }
-    caption = ""
+    if !followUp { caption = "" }
     audio?.lowTone()
     waitForWakeWord()
   }
 
+  private func afterReply() {
+    let keepTalking = UserDefaults.standard.object(forKey: "conversation") as? Bool ?? true
+    if keepTalking { startFollowUp() } else { waitForWakeWord() }
+  }
+
+  // Keeps the conversation going without the wake word.
+  private func startFollowUp() {
+    phase = .hearing
+    followUp = true
+    waitingForFollowUp = true
+    status = "Your turn. Say \"stop\" to end."
+    question = ""
+    heardAt = Date()
+    changedAt = Date()
+    audio?.readyTone()
+    listenAgain()
+  }
+
   private func waitForWakeWord() {
     phase = .waiting
+    followUp = false
+    waitingForFollowUp = false
     status = "Say \"\(wakeWord)\""
     question = ""
     listenAgain()
@@ -664,6 +732,9 @@ final class VisionAI {
   private func startQuestion() {
     if phase == .thinking || phase == .speaking { interrupt() }
     phase = .hearing
+    followUp = false
+    maybeEcho = false
+    waitingForFollowUp = false
     status = "Listening..."
     question = ""
     carried = ""
@@ -671,11 +742,9 @@ final class VisionAI {
     sentPhoto = nil
     heardAt = Date()
     changedAt = Date()
-    bestFrame = nil
-    bestSharpness = -1
     audio?.chime()
     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    takePicture()
+    startPictures()
     // Brings the camera back if it stopped, for example after the glasses were taken off.
     if camera?.hasStream == false { Task { await self.startCamera() } }
   }
@@ -683,16 +752,15 @@ final class VisionAI {
   private func ask() {
     takePicture()
     let text = question
-    let photo = bestFrame
+    followUp = false
+    waitingForFollowUp = false
     phase = .thinking
-    status = photo == nil ? "Thinking... (no camera picture)" : "Thinking..."
-    sentPhoto = photo
+    status = "Thinking..."
     reply = ""
     replyDone = false
     askedAt = Date()
     listenAgain()
-    let jpeg = photo?.jpegData(compressionQuality: 0.8)
-    exchangeTask = Task { await self.answer(text, jpeg: jpeg) }
+    exchangeTask = Task { await self.answer(text) }
   }
 
   private func interrupt() {
@@ -713,9 +781,19 @@ final class VisionAI {
     socket = nil
   }
 
-  private func answer(_ text: String, jpeg: Data?) async {
+  private func answer(_ text: String) async {
+    // The real photo takes about a second to arrive from the glasses.
+    while !Task.isCancelled, photoPending, Date().timeIntervalSince(photoAskedAt) < 2.5 {
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    if Task.isCancelled { return }
+    let photo = hiResPhoto ?? bestFrame
+    sentPhoto = photo
+    if photo == nil { status = "Thinking... (no camera picture)" }
+    let jpeg = photo.map { Self.jpeg($0) }
+
     var problem = "no reply"
-    for _ in 0..<4 {
+    for _ in 0..<5 {
       if Task.isCancelled { return }
       // A connection left idle for a long time is usually dead, so start a new one.
       if socket != nil, Date().timeIntervalSince(lastExchangeAt) > 240 { closeSocket() }
@@ -738,6 +816,7 @@ final class VisionAI {
       }
     }
     replyDone = true
+    configIndex = 0
     waitForWakeWord()
     status = "No answer. Check your key and internet. (\(problem))"
   }
@@ -801,9 +880,12 @@ final class VisionAI {
     socket = ws
     ws.resume()
 
+    var output: [String: Any] = ["responseModalities": ["AUDIO"]]
+    // Look at the photo in full detail, so small print can be read.
+    if config.sharp { output["mediaResolution"] = "MEDIA_RESOLUTION_HIGH" }
     var settings: [String: Any] = [
       "model": config.model,
-      "generationConfig": ["responseModalities": ["AUDIO"]],
+      "generationConfig": output,
       "systemInstruction": ["parts": [["text": instructions]]],
       "outputAudioTranscription": [String: Any](),
       "contextWindowCompression": ["slidingWindow": [String: Any]()],
@@ -843,7 +925,7 @@ final class VisionAI {
     playbackEndsAt = max(playbackEndsAt, Date()).addingTimeInterval(seconds)
     if phase == .thinking {
       phase = .speaking
-      status = "Speaking. Say \"stop\" to cut it off."
+      status = "Speaking. Say \"stop\" to end."
     }
   }
 
@@ -867,6 +949,35 @@ final class VisionAI {
   func newFrame(_ image: UIImage) {
     latestFrame = image
     latestFrameAt = Date()
+  }
+
+  // For each new question: ask the glasses for a real photo, and watch the video as a backup.
+  private func startPictures() {
+    bestFrame = nil
+    bestSharpness = -1
+    hiResPhoto = nil
+    photoAskedAt = Date()
+    photoPending = camera?.photoForAssistant() ?? false
+    takePicture()
+  }
+
+  // The real photo from the glasses has arrived.
+  func gotPhoto(_ image: UIImage) {
+    guard photoPending, Date().timeIntervalSince(photoAskedAt) < 8 else { return }
+    photoPending = false
+    hiResPhoto = image
+  }
+
+  // Turned upright, and no bigger than needed, before it is sent.
+  private static func jpeg(_ image: UIImage) -> Data {
+    let longest = max(image.size.width, image.size.height, 1)
+    let scale = min(1, 1600 / longest)
+    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { _ in
+      image.draw(in: CGRect(origin: .zero, size: size))
+    }
   }
 
   // Looks at the newest frame and keeps it if it is the sharpest so far.
@@ -999,6 +1110,11 @@ final class VoiceAudio {
   func chime() {
     note(660, seconds: 0.07)
     note(990, seconds: 0.09)
+  }
+
+  // One soft note: your turn to talk.
+  func readyTone() {
+    note(880, seconds: 0.08)
   }
 
   // One low note: stopped or cancelled.
