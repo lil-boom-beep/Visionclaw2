@@ -120,7 +120,8 @@ final class SnapRecorder: @unchecked Sendable {
   private func close(cut: Date?) -> AVAssetWriter? {
     lock.lock()
     defer { lock.unlock() }
-    guard let open = writer else {
+    // Touching a writer that already failed would crash.
+    guard let open = writer, open.status == .writing else {
       clear()
       return nil
     }

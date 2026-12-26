@@ -420,6 +420,7 @@ final class VisionAI {
   @ObservationIgnored private var tapped: String?
   @ObservationIgnored private var shortcutResult: Bool?
   @ObservationIgnored private var acted = false
+  @ObservationIgnored private var sentThisTurn: Set<String> = []
   @ObservationIgnored private var mayGreet = false
   @ObservationIgnored private var greeting = false
   @ObservationIgnored private var recordingStartedAt = Date()
@@ -808,6 +809,18 @@ final class VisionAI {
         // The iPhone rewrote the wake word as something else. Keep what came after it.
         update(words.dropFirst(wakeEnd).joined(separator: " "))
       }
+    case .thinking where greeting && reply.isEmpty && words.count >= 2 && afterWakeWord(text) == nil:
+      // They went straight into the question: skip the hello.
+      interrupt()
+      phase = .hearing
+      greeting = false
+      status = "Listening..."
+      question = ""
+      carried = ""
+      wholeTranscript = true
+      heardAt = Date()
+      startPictures()
+      update(text)
     case .thinking, .speaking:
       // The reply check stops it from reacting to its own voice.
       if let after = afterWakeWord(text), afterWakeWord(reply) == nil {
@@ -1053,6 +1066,7 @@ final class VisionAI {
     let jpeg = photo.map { Self.jpeg($0) }
 
     acted = false
+    sentThisTurn = []
     var problem = "no reply"
     for _ in 0..<Self.configs.count {
       if Task.isCancelled { return }
@@ -1315,12 +1329,21 @@ final class VisionAI {
         let left = wait - Date().timeIntervalSince(began)
         if left <= 0 { return nil }
         status = countdown ? "Sending in \(Int(left.rounded(.up)))... say \"no\" to hold it" : prompt
-      } else if Date().timeIntervalSince(changedAt) > (Self.yeses.contains(answerWords) ? 0.7 : 1.4) {
+      } else if Date().timeIntervalSince(changedAt) > (Self.isGo(answerWords) ? 0.7 : 1.4) {
         return answerWords
       }
       try? await Task.sleep(for: .milliseconds(100))
     }
     return "no"
+  }
+
+  private static func isGo(_ said: String) -> Bool {
+    if yeses.contains(said) { return true }
+    let words = said.split(separator: " ").map { String($0) }
+    let holds: Set<String> = ["no", "not", "nah", "dont", "wait", "but", "change", "stop", "cancel", "wrong", "hold"]
+    let starts: Set<String> = ["yes", "yeah", "yea", "yep", "yup", "yessir", "send", "bet"]
+    guard words.count <= 4, let first = words.first, starts.contains(first) else { return false }
+    return !words.contains { holds.contains($0) }
   }
 
   // MARK: Texting
@@ -1350,12 +1373,14 @@ final class VisionAI {
       return "Not sent: several contacts match \(who): \(names). Ask which one, then call send_text with the full name."
     }
 
+    let key = person.number + "\n" + message
+    if sentThisTurn.contains(key) { return "That was already sent. Do not send it again." }
     sentPhoto = nil
     caption = "To \(person.name): \(message)"
     let answer = await askUser("Sure, texting \(person.name): \(message)", wait: 5, countdown: true)
     if Task.isCancelled { return "Not sent: cancelled." }
     // Silence or a clear yes sends it. Anything else holds it.
-    if let answer, !Self.yeses.contains(answer) {
+    if let answer, !Self.isGo(answer) {
       audio?.lowTone()
       caption = "Not sent"
       return "Not sent. They said: \"\(answer)\". If that corrects the message or the person, call send_text again with the fix. Otherwise just say okay."
@@ -1370,6 +1395,7 @@ final class VisionAI {
 
     switch await deliver(to: person, message) {
     case true?:
+      sentThisTurn.insert(key)
       playChime()
       caption = "Sent to \(person.name): \(message)"
       return "Sent. Reply with only the word: Sent."
