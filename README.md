@@ -27,4 +27,6 @@ A glasses firmware update can switch Developer Mode back off.
 
 After each answer it keeps listening, so just keep talking. Say **"stop"** or **"goodbye"** to end, or stay quiet for about 10 seconds. You can turn this off under the gear.
 
+A chime means it started listening. A soft beep every 5 seconds means the mic is on; change or turn it off under the gear.
+
 Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.

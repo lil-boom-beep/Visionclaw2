@@ -210,6 +210,8 @@ struct VisionAISettings: View {
   @AppStorage("wakeWord") private var wakeWord = "Lil Boom"
   @AppStorage("extraInstructions") private var extra = ""
   @AppStorage("conversation") private var conversation = true
+  @AppStorage("micBeep") private var micBeep = true
+  @AppStorage("micBeepLevel") private var micBeepLevel = 0.03
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -234,9 +236,22 @@ struct VisionAISettings: View {
         Section("Conversation") {
           Toggle("Keep listening after answers", isOn: $conversation)
         }
+        Section("Mic beep") {
+          Toggle("Soft beep every 5 seconds", isOn: $micBeep)
+          if micBeep {
+            Slider(value: $micBeepLevel, in: 0.01...0.15) {
+              Text("Beep loudness")
+            } minimumValueLabel: {
+              Image(systemName: "speaker.fill")
+            } maximumValueLabel: {
+              Image(systemName: "speaker.wave.3.fill")
+            }
+          }
+        }
         Section("How to use it") {
           Text("Look at something, say your wake word, and ask. Stop talking and it answers.")
           Text("Then just keep talking. Say \"stop\" or \"goodbye\" to end, or stay quiet for 10 seconds.")
+          Text("A chime means it started listening. The soft beep means the mic is on.")
           Text("Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.")
         }
       }
@@ -309,6 +324,7 @@ final class VisionAI {
   @ObservationIgnored private var hiResPhoto: UIImage?
   @ObservationIgnored private var photoAskedAt = Date.distantPast
   @ObservationIgnored private var photoPending = false
+  @ObservationIgnored private var beepedAt = Date.distantPast
 
   // Tried in order, so one retired model or setting does not break the app.
   private static let configs: [(model: String, search: Bool, sharp: Bool)] = [
@@ -419,6 +435,7 @@ final class VisionAI {
       try? await Task.sleep(for: .seconds(2))
     }
     guard mine == generation else { return }
+    playChime()
     await startCamera()
   }
 
@@ -476,6 +493,7 @@ final class VisionAI {
       do {
         try startAudio()
         listenAgain()
+        if Date().timeIntervalSince(beepedAt) > 3 { playChime() }
       } catch {
         // Tried again on the next tick.
       }
@@ -485,6 +503,7 @@ final class VisionAI {
     }
     let live = Date().timeIntervalSince(latestFrameAt) < 2
     if live != cameraLive { cameraLive = live }
+    micBeep()
 
     switch phase {
     case .off:
@@ -513,6 +532,24 @@ final class VisionAI {
         giveUp("Lost the connection. Try again.")
       }
     }
+  }
+
+  private func playChime() {
+    audio?.chime()
+    beepedAt = Date()
+  }
+
+  // A quiet reminder that the mic is on.
+  private func micBeep() {
+    if phase == .speaking {
+      beepedAt = Date()
+      return
+    }
+    guard phase != .off, audio?.isRunning == true, Date().timeIntervalSince(beepedAt) >= 5 else { return }
+    beepedAt = Date()
+    let settings = UserDefaults.standard
+    guard settings.object(forKey: "micBeep") as? Bool ?? true else { return }
+    audio?.beep(level: Float(settings.object(forKey: "micBeepLevel") as? Double ?? 0.03))
   }
 
   private func giveUp(_ message: String) {
@@ -716,7 +753,7 @@ final class VisionAI {
     question = ""
     heardAt = Date()
     changedAt = Date()
-    audio?.readyTone()
+    playChime()
     listenAgain()
   }
 
@@ -742,7 +779,7 @@ final class VisionAI {
     sentPhoto = nil
     heardAt = Date()
     changedAt = Date()
-    audio?.chime()
+    playChime()
     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     startPictures()
     // Brings the camera back if it stopped, for example after the glasses were taken off.
@@ -1106,15 +1143,15 @@ final class VoiceAudio {
     return Double(frames) / 24000
   }
 
-  // Two rising notes: it heard the wake word.
+  // Two rising notes: it started listening.
   func chime() {
     note(660, seconds: 0.07)
     note(990, seconds: 0.09)
   }
 
-  // One soft note: your turn to talk.
-  func readyTone() {
-    note(880, seconds: 0.08)
+  // A short, quiet blip: the mic is on.
+  func beep(level: Float) {
+    note(880, seconds: 0.06, level: level)
   }
 
   // One low note: stopped or cancelled.
@@ -1122,7 +1159,7 @@ final class VoiceAudio {
     note(330, seconds: 0.14)
   }
 
-  private func note(_ pitch: Float, seconds: Double) {
+  private func note(_ pitch: Float, seconds: Double, level: Float = 0.2) {
     let frames = Int(seconds * 24000)
     guard let player, engine?.isRunning == true,
       let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(frames)),
@@ -1133,7 +1170,7 @@ final class VoiceAudio {
       // Short fade in and out so it does not click.
       let fade: Float = min(1, Float(min(i, frames - i)) / 240)
       let angle: Float = Float(i) * 2 * Float.pi * pitch / 24000
-      channel[i] = 0.2 * fade * sinf(angle)
+      channel[i] = level * fade * sinf(angle)
     }
     player.scheduleBuffer(buffer, completionHandler: nil)
     if !player.isPlaying { player.play() }
