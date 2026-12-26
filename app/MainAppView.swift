@@ -426,6 +426,7 @@ final class VisionAI {
   @ObservationIgnored private var recordingStartedAt = Date()
   @ObservationIgnored private var doneHeardAt: Date?
   @ObservationIgnored private var ducking = false
+  @ObservationIgnored private var waitingSince = Date.distantPast
 
   private var usesPhoneCamera: Bool { UserDefaults.standard.bool(forKey: "phoneCamera") }
   private var usesPhoneMic: Bool { UserDefaults.standard.bool(forKey: "phoneMic") }
@@ -809,7 +810,7 @@ final class VisionAI {
         // The iPhone rewrote the wake word as something else. Keep what came after it.
         update(words.dropFirst(wakeEnd).joined(separator: " "))
       }
-    case .thinking where greeting && reply.isEmpty && words.count >= 2 && afterWakeWord(text) == nil:
+    case .thinking where greeting && reply.isEmpty && words.count >= 2 && !words.contains("stop") && afterWakeWord(text) == nil:
       // They went straight into the question: skip the hello.
       interrupt()
       phase = .hearing
@@ -971,6 +972,7 @@ final class VisionAI {
 
   private func waitForWakeWord() {
     phase = .waiting
+    waitingSince = Date()
     asking = false
     answerOpen = false
     mayGreet = false
@@ -1274,6 +1276,7 @@ final class VisionAI {
   private func updateDucking() {
     let wanted = wantsDucking
     guard wanted != ducking, audio?.isRunning == true else { return }
+    if !wanted, Date().timeIntervalSince(waitingSince) < 0.5 { return }
     ducking = wanted
     let session = AVAudioSession.sharedInstance()
     try? VoiceAudio.configure(phoneMic: usesPhoneMic, duck: wanted)
@@ -1403,6 +1406,7 @@ final class VisionAI {
       caption = "Not sent"
       return "Not sent: they closed it or the shortcut failed. Tell them in a few words."
     default:
+      sentThisTurn.insert(key)
       caption = "Check Messages to see if it sent"
       return "Unknown whether it sent. Tell them to check Messages."
     }
@@ -1482,6 +1486,10 @@ final class VisionAI {
       }
     } else if camera?.hasStream == false {
       await startCamera()
+      let began = Date()
+      while camera?.hasStream == false, Date().timeIntervalSince(began) < 5, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(100))
+      }
     }
     if Task.isCancelled { return }
     let canSee = usesPhoneCamera ? Date().timeIntervalSince(latestFrameAt) < 2 : camera?.hasStream == true
@@ -1496,7 +1504,7 @@ final class VisionAI {
     if Task.isCancelled { return }
     SnapRecorder.shared.start(phone: usesPhoneCamera)
     let asked = Date()
-    while !SnapRecorder.shared.isRunning, Date().timeIntervalSince(asked) < 6, !Task.isCancelled {
+    while !SnapRecorder.shared.isRunning, Date().timeIntervalSince(asked) < 10, !Task.isCancelled {
       try? await Task.sleep(for: .milliseconds(50))
     }
     if Task.isCancelled { return }
