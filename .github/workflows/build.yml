@@ -1,0 +1,905 @@
+# Builds "VisionClaw" for Ray-Ban Meta Gen 2 on a free GitHub Mac.
+# Meta's official camera sample (toolkit 1.2.0) + wake word "Lil Boom",
+# sharpest-photo picking, Gemini Live answers with Google Search, and "stop".
+# Connects over Bluetooth so it can be signed with a free Apple ID.
+name: Build VisionClaw
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - name: Get Meta's glasses toolkit
+        run: |
+          git init -q toolkit && cd toolkit
+          # Release 1.2.0 (Dec 17, 2026), pinned so later changes cannot break this build.
+          git fetch -q --depth 1 https://github.com/facebook/meta-wearables-dat-ios.git 0b53e63aa8f2d45127d1887e8a425dd5236e3bf5
+          git checkout -q FETCH_HEAD
+
+      - name: Add the voice AI
+        working-directory: toolkit/samples/CameraAccess
+        run: |
+          cat > CameraAccess/Views/MainAppView.swift <<'SWIFT'
+          import AVFoundation
+          import MWDATCore
+          import Observation
+          import Speech
+          import SwiftUI
+          import UIKit
+
+          struct MainAppView: View {
+            let wearables: WearablesInterface
+            var viewModel: WearablesViewModel
+
+            var body: some View {
+              VStack(spacing: 0) {
+                if viewModel.registrationState == .registered {
+                  CameraView(wearables: wearables, wearablesVM: viewModel)
+                    .frame(maxHeight: .infinity)
+                } else {
+                  HomeScreenView(viewModel: viewModel)
+                    .frame(maxHeight: .infinity)
+                }
+                VisionAIBar()
+              }
+              .background(Color.black.ignoresSafeArea())
+            }
+          }
+
+          // MARK: - The bar at the bottom of the screen
+
+          struct VisionAIBar: View {
+            @AppStorage("wakeWord") private var wakeWord = "Lil Boom"
+            @State private var showSettings = false
+
+            var body: some View {
+              let ai = VisionAI.shared
+              let name = wakeWord.isEmpty ? "Lil Boom" : wakeWord
+              VStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 10) {
+                  if let photo = ai.sentPhoto {
+                    Image(uiImage: photo)
+                      .resizable()
+                      .scaledToFill()
+                      .frame(width: 44, height: 64)
+                      .clipShape(RoundedRectangle(cornerRadius: 8))
+                  }
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(ai.status)
+                      .font(.subheadline.weight(.semibold))
+                    if !ai.caption.isEmpty {
+                      Text(ai.caption)
+                        .font(.footnote)
+                        .lineLimit(3)
+                        .truncationMode(.head)
+                    }
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 10) {
+                  Button {
+                    if ai.phase == .off { ai.start() } else { ai.stop() }
+                  } label: {
+                    Label(ai.phase == .off ? "Start \(name)" : "Turn off", systemImage: ai.phase == .off ? "waveform" : "power")
+                      .frame(maxWidth: .infinity)
+                      .frame(height: 32)
+                  }
+                  .buttonStyle(.borderedProminent)
+                  .tint(ai.phase == .off ? Color.blue : Color.gray)
+
+                  if ai.phase == .waiting {
+                    Button {
+                      ai.askNow()
+                    } label: {
+                      Label("Ask", systemImage: "mic.fill").frame(height: 32)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.green)
+                  }
+                  if ai.phase == .thinking || ai.phase == .speaking {
+                    Button {
+                      ai.stopReply()
+                    } label: {
+                      Label("Stop", systemImage: "stop.fill").frame(height: 32)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.red)
+                  }
+                  Button {
+                    showSettings = true
+                  } label: {
+                    Image(systemName: "gearshape.fill").frame(height: 32)
+                  }
+                  .buttonStyle(.bordered)
+                }
+              }
+              .foregroundStyle(.white)
+              .padding(.horizontal, 20)
+              .padding(.vertical, 8)
+              .frame(maxWidth: .infinity)
+              .background(Color.black)
+              .sheet(isPresented: $showSettings) { VisionAISettings() }
+            }
+          }
+
+          struct VisionAISettings: View {
+            @AppStorage("geminiKey") private var key = ""
+            @AppStorage("wakeWord") private var wakeWord = "Lil Boom"
+            @AppStorage("extraInstructions") private var extra = ""
+            @Environment(\.dismiss) private var dismiss
+
+            var body: some View {
+              NavigationStack {
+                Form {
+                  Section("Gemini key, free at aistudio.google.com/apikey") {
+                    TextField("Paste key here", text: $key)
+                      .textInputAutocapitalization(.never)
+                      .autocorrectionDisabled()
+                  }
+                  Section("Wake word") {
+                    TextField("Lil Boom", text: $wakeWord)
+                  }
+                  Section("How should it talk? (optional)") {
+                    TextField("Example: short and blunt", text: $extra, axis: .vertical)
+                  }
+                }
+                .navigationTitle("Settings")
+                .toolbar {
+                  Button("Done") { dismiss() }
+                }
+              }
+            }
+          }
+
+          // MARK: - The assistant
+
+          @Observable
+          @MainActor
+          final class VisionAI {
+            static let shared = VisionAI()
+
+            enum Phase { case off, waiting, hearing, thinking, speaking }
+
+            private(set) var phase = Phase.off
+            private(set) var status = "AI is off"
+            private(set) var caption = ""
+            private(set) var sentPhoto: UIImage?
+
+            // Set by the camera screen so one tap can start the glasses camera too.
+            @ObservationIgnored weak var camera: CameraViewModel?
+            @ObservationIgnored private var startedCamera = false
+
+            @ObservationIgnored private var generation = 0
+            @ObservationIgnored private var audio: VoiceAudio?
+            @ObservationIgnored private var ticker: Task<Void, Never>?
+
+            @ObservationIgnored private let feed = SpeechFeed()
+            @ObservationIgnored private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+            @ObservationIgnored private var recognition: SFSpeechRecognitionTask?
+            @ObservationIgnored private var recognitionID = 0
+            @ObservationIgnored private var recognitionEnded = false
+            @ObservationIgnored private var recognitionStarted = Date()
+            @ObservationIgnored private var wholeTranscript = false
+            @ObservationIgnored private var carried = ""
+
+            @ObservationIgnored private var question = ""
+            @ObservationIgnored private var heardAt = Date()
+            @ObservationIgnored private var changedAt = Date()
+            @ObservationIgnored private var askedAt = Date()
+
+            @ObservationIgnored private var socket: URLSessionWebSocketTask?
+            @ObservationIgnored private var exchangeTask: Task<Void, Never>?
+            @ObservationIgnored private var configIndex = 0
+            @ObservationIgnored private var reply = ""
+            @ObservationIgnored private var replyDone = true
+            @ObservationIgnored private var playbackEndsAt = Date()
+
+            @ObservationIgnored private var latestFrame: UIImage?
+            @ObservationIgnored private var latestFrameAt = Date.distantPast
+            @ObservationIgnored private var bestFrame: UIImage?
+            @ObservationIgnored private var bestSharpness = -1.0
+
+            // Tried in order, so one retired model or setting does not break the app.
+            private static let configs: [(model: String, search: Bool)] = [
+              ("models/gemini-3.8-live", true),
+              ("models/gemini-2.5-flash-native-audio-preview-12-2025", true),
+              ("models/gemini-3.8-live", false),
+            ]
+
+            private static let endpoint =
+              "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+            private init() {}
+
+            private var apiKey: String {
+              (UserDefaults.standard.string(forKey: "geminiKey") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            private var wakeWord: String {
+              let saved = (UserDefaults.standard.string(forKey: "wakeWord") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+              return saved.isEmpty ? "Lil Boom" : saved
+            }
+
+            private var instructions: String {
+              var text = "You are \(wakeWord), a voice assistant in someone's Ray-Ban Meta glasses. "
+              text += "The picture is what they are looking at right now. Answer in one to three short sentences. "
+              text += "If they ask about a product, name it, and use Google Search for where to buy it and the price. "
+              text += "If you cannot tell from the picture, say so."
+              let extra = (UserDefaults.standard.string(forKey: "extraInstructions") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+              if !extra.isEmpty { text += " Also: \(extra)" }
+              return text
+            }
+
+            // MARK: On and off
+
+            func start() {
+              guard phase == .off else { return }
+              guard !apiKey.isEmpty else {
+                status = "Tap the gear and paste your Gemini key first"
+                return
+              }
+              generation += 1
+              let mine = generation
+              phase = .waiting
+              status = "Starting..."
+              UIApplication.shared.isIdleTimerDisabled = true
+              Task { await self.setUp(mine) }
+            }
+
+            func stop() {
+              shutDown("AI is off")
+            }
+
+            private func setUp(_ mine: Int) async {
+              let mic = await AVAudioApplication.requestRecordPermission()
+              let speech = await Self.speechAllowed()
+              guard mine == generation else { return }
+              guard mic, speech, recognizer != nil else {
+                shutDown("Allow Microphone and Speech Recognition for this app in iPhone Settings")
+                return
+              }
+              do {
+                try startAudio()
+              } catch {
+                shutDown("Mic problem: \(error.localizedDescription)")
+                return
+              }
+              waitForWakeWord()
+              ticker = Task {
+                while !Task.isCancelled {
+                  try? await Task.sleep(for: .milliseconds(250))
+                  if !Task.isCancelled { self.tick() }
+                }
+              }
+              await startCamera()
+            }
+
+            private func shutDown(_ message: String) {
+              generation += 1
+              phase = .off
+              status = message
+              caption = ""
+              sentPhoto = nil
+              ticker?.cancel()
+              ticker = nil
+              cancelExchange()
+              recognitionID += 1
+              recognition?.cancel()
+              recognition = nil
+              feed.replace(with: nil)
+              audio?.stop()
+              audio = nil
+              if startedCamera { camera?.endSession() }
+              startedCamera = false
+              try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+              UIApplication.shared.isIdleTimerDisabled = false
+            }
+
+            private func startCamera() async {
+              guard let camera, !camera.hasStream else { return }
+              if !camera.hasSession {
+                guard camera.hasActiveDevice else { return }
+                camera.startSession()
+                startedCamera = true
+              }
+              for _ in 0..<40 where !camera.isSessionActive {
+                try? await Task.sleep(for: .milliseconds(250))
+              }
+              if phase != .off, camera.isSessionActive, !camera.hasStream {
+                await camera.startStreaming()
+              }
+            }
+
+            // MARK: Clock
+
+            private func tick() {
+              if audio?.isRunning != true {
+                audio?.stop()
+                audio = nil
+                try? startAudio()
+                listenAgain()
+              }
+              if recognitionEnded, Date().timeIntervalSince(recognitionStarted) > 1 {
+                listenAgain()
+              }
+              switch phase {
+              case .off:
+                break
+              case .waiting:
+                if Date().timeIntervalSince(recognitionStarted) > 55 { listenAgain() }
+              case .hearing:
+                takePicture()
+                let silent = Date().timeIntervalSince(changedAt)
+                let total = Date().timeIntervalSince(heardAt)
+                if question.isEmpty {
+                  if total > 7 { waitForWakeWord() }
+                } else if silent > 1.6 || total > 20 {
+                  ask()
+                }
+              case .thinking:
+                if Date().timeIntervalSince(askedAt) > 30 {
+                  cancelExchange()
+                  configIndex = (configIndex + 1) % Self.configs.count
+                  replyDone = true
+                  waitForWakeWord()
+                  status = "No answer. Try again."
+                }
+              case .speaking:
+                if replyDone && Date() > playbackEndsAt.addingTimeInterval(0.5) { waitForWakeWord() }
+              }
+            }
+
+            // MARK: Listening (on the phone, nothing is sent anywhere yet)
+
+            private func listenAgain() {
+              recognitionID += 1
+              let id = recognitionID
+              recognition?.cancel()
+              recognition = nil
+              recognitionEnded = false
+              recognitionStarted = Date()
+              wholeTranscript = phase == .hearing
+              carried = phase == .hearing ? question : ""
+              guard let recognizer, phase != .off else { return }
+
+              let request = SFSpeechAudioBufferRecognitionRequest()
+              request.shouldReportPartialResults = true
+              request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+              request.contextualStrings = [wakeWord, "stop"]
+              feed.replace(with: request)
+              recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
+                let text = result?.bestTranscription.formattedString
+                let ended = error != nil || result?.isFinal == true
+                Task { @MainActor [weak self] in
+                  self?.recognized(text, ended: ended, id: id)
+                }
+              }
+            }
+
+            private func recognized(_ text: String?, ended: Bool, id: Int) {
+              guard id == recognitionID, phase != .off else { return }
+              if ended { recognitionEnded = true }
+              if let text, !text.isEmpty { heard(text) }
+            }
+
+            private func heard(_ text: String) {
+              switch phase {
+              case .off:
+                break
+              case .waiting:
+                if let after = afterWakeWord(text) {
+                  startQuestion()
+                  update(after)
+                }
+              case .hearing:
+                if let after = afterWakeWord(text) {
+                  update(after)
+                } else if wholeTranscript {
+                  update(carried.isEmpty ? text : carried + " " + text)
+                }
+              case .thinking, .speaking:
+                if let after = afterWakeWord(text), afterWakeWord(reply) == nil {
+                  startQuestion()
+                  update(after)
+                } else if Self.words(text).contains("stop"), !Self.words(reply).contains("stop") {
+                  stopReply()
+                }
+              }
+            }
+
+            private static func words(_ text: String) -> [String] {
+              text.lowercased()
+                .replacingOccurrences(of: "'", with: "")
+                .replacingOccurrences(of: "\u{2019}", with: "")
+                .split { !$0.isLetter && !$0.isNumber }
+                .map { String($0) }
+            }
+
+            // Other ways the phone may write down the same sounds.
+            private static let soundsLike: [String: Set<String>] = [
+              "lil": ["little", "lill", "lyl"],
+              "boom": ["boon", "boone", "bloom", "boo"],
+            ]
+
+            // How many heard words the wake word takes up at this spot, or 0 if it is not there.
+            private static func matchLength(_ heard: [String], at start: Int, wake: [String]) -> Int {
+              if wake == ["lil", "boom"], ["lilboom", "liboom", "lilboo"].contains(heard[start]) { return 1 }
+              guard start + wake.count <= heard.count else { return 0 }
+              for (offset, word) in wake.enumerated() {
+                let said = heard[start + offset]
+                if said != word && soundsLike[word]?.contains(said) != true { return 0 }
+              }
+              return wake.count
+            }
+
+            // Everything said after the wake word, or nil if it was not said.
+            private func afterWakeWord(_ text: String) -> String? {
+              let heard = Self.words(text)
+              var wake = Self.words(wakeWord)
+              if wake.isEmpty { wake = ["lil", "boom"] }
+              for start in stride(from: heard.count - 1, through: 0, by: -1) {
+                let length = Self.matchLength(heard, at: start, wake: wake)
+                if length > 0 {
+                  return heard[(start + length)...].joined(separator: " ")
+                }
+              }
+              return nil
+            }
+
+            private func update(_ new: String) {
+              guard new != question else { return }
+              question = new
+              caption = new
+              changedAt = Date()
+            }
+
+            // MARK: Question and answer
+
+            func askNow() {
+              guard phase == .waiting else { return }
+              startQuestion()
+              listenAgain()
+            }
+
+            func stopReply() {
+              guard phase == .thinking || phase == .speaking else { return }
+              interrupt()
+              waitForWakeWord()
+            }
+
+            private func waitForWakeWord() {
+              phase = .waiting
+              status = "Say \"\(wakeWord)\""
+              question = ""
+              listenAgain()
+            }
+
+            private func startQuestion() {
+              if phase == .thinking || phase == .speaking { interrupt() }
+              phase = .hearing
+              status = "Listening..."
+              question = ""
+              carried = ""
+              caption = ""
+              sentPhoto = nil
+              heardAt = Date()
+              changedAt = Date()
+              bestFrame = nil
+              bestSharpness = -1
+              audio?.beep()
+              takePicture()
+              // Brings the camera back if it stopped, for example after leaving the app.
+              if camera?.hasStream == false { Task { await self.startCamera() } }
+            }
+
+            private func ask() {
+              takePicture()
+              let text = question
+              let photo = bestFrame
+              phase = .thinking
+              status = photo == nil ? "Thinking... (no camera picture)" : "Thinking..."
+              sentPhoto = photo
+              reply = ""
+              replyDone = false
+              askedAt = Date()
+              listenAgain()
+              let jpeg = photo?.jpegData(compressionQuality: 0.8)
+              exchangeTask = Task { await self.answer(text, jpeg: jpeg) }
+            }
+
+            private func interrupt() {
+              if !replyDone { cancelExchange() }
+              replyDone = true
+              audio?.clear()
+              playbackEndsAt = Date()
+            }
+
+            private func cancelExchange() {
+              exchangeTask?.cancel()
+              exchangeTask = nil
+              closeSocket()
+            }
+
+            private func closeSocket() {
+              socket?.cancel(with: .normalClosure, reason: nil)
+              socket = nil
+            }
+
+            private func answer(_ text: String, jpeg: Data?) async {
+              var problem = "no reply"
+              for _ in 0..<4 {
+                if Task.isCancelled { return }
+                let reused = socket != nil
+                do {
+                  try await exchange(text, jpeg: jpeg)
+                  return
+                } catch {
+                  if Task.isCancelled { return }
+                  let serverReason = socket?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                  problem = serverReason.isEmpty ? error.localizedDescription : serverReason
+                  closeSocket()
+                  if phase == .speaking {
+                    replyDone = true
+                    return
+                  }
+                  if !reused { configIndex = (configIndex + 1) % Self.configs.count }
+                }
+              }
+              replyDone = true
+              waitForWakeWord()
+              status = "Couldn't get an answer: \(problem)"
+            }
+
+            private func exchange(_ text: String, jpeg: Data?) async throws {
+              let ws = try await connected()
+              if let jpeg {
+                let picture = ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]
+                try await ws.send(.string(Self.json(["realtimeInput": ["video": picture]])))
+                try await Task.sleep(for: .milliseconds(400))
+              }
+              try await ws.send(.string(Self.json(["realtimeInput": ["text": text]])))
+
+              var gotSomething = false
+              var serverIsClosing = false
+              while true {
+                let message = try await Self.receive(ws)
+                try Task.checkCancellation()
+                if message["goAway"] != nil { serverIsClosing = true }
+                guard let content = message["serverContent"] as? [String: Any] else { continue }
+                if let turn = content["modelTurn"] as? [String: Any],
+                  let parts = turn["parts"] as? [[String: Any]]
+                {
+                  for part in parts {
+                    if let inline = part["inlineData"] as? [String: Any],
+                      let base64 = inline["data"] as? String,
+                      let pcm = Data(base64Encoded: base64)
+                    {
+                      play(pcm)
+                      gotSomething = true
+                    }
+                  }
+                }
+                if let spoken = content["outputTranscription"] as? [String: Any],
+                  let piece = spoken["text"] as? String
+                {
+                  reply += piece
+                  caption = reply
+                  gotSomething = true
+                }
+                if content["turnComplete"] as? Bool == true && gotSomething { break }
+              }
+              replyDone = true
+              if serverIsClosing { closeSocket() }
+              if phase == .thinking {
+                waitForWakeWord()
+                status = "Got a text answer with no sound"
+              }
+            }
+
+            private func connected() async throws -> URLSessionWebSocketTask {
+              if let socket { return socket }
+              var components = URLComponents(string: Self.endpoint)!
+              components.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+              guard let url = components.url else { throw URLError(.badURL) }
+              let config = Self.configs[configIndex]
+              let ws = URLSession.shared.webSocketTask(with: url)
+              ws.maximumMessageSize = 16 * 1024 * 1024
+              socket = ws
+              ws.resume()
+
+              var settings: [String: Any] = [
+                "model": config.model,
+                "generationConfig": ["responseModalities": ["AUDIO"]],
+                "systemInstruction": ["parts": [["text": instructions]]],
+                "outputAudioTranscription": [String: Any](),
+                "contextWindowCompression": ["slidingWindow": [String: Any]()],
+              ]
+              if config.search {
+                settings["tools"] = [["googleSearch": [String: Any]()]]
+              }
+              try await ws.send(.string(Self.json(["setup": settings])))
+              var ready = false
+              while !ready {
+                let message = try await Self.receive(ws)
+                ready = message["setupComplete"] != nil
+              }
+              try Task.checkCancellation()
+              return ws
+            }
+
+            private static func receive(_ ws: URLSessionWebSocketTask) async throws -> [String: Any] {
+              let message = try await ws.receive()
+              let data: Data
+              switch message {
+              case .string(let text): data = Data(text.utf8)
+              case .data(let bytes): data = bytes
+              @unknown default: data = Data()
+              }
+              return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+            }
+
+            private static func json(_ object: [String: Any]) -> String {
+              guard let data = try? JSONSerialization.data(withJSONObject: object) else { return "{}" }
+              return String(decoding: data, as: UTF8.self)
+            }
+
+            private func play(_ pcm: Data) {
+              guard let audio else { return }
+              let seconds = audio.play(pcm)
+              playbackEndsAt = max(playbackEndsAt, Date()).addingTimeInterval(seconds)
+              if phase == .thinking {
+                phase = .speaking
+                status = "Speaking. Say \"stop\" to cut it off."
+              }
+            }
+
+            private func startAudio() throws {
+              let pipe = VoiceAudio()
+              try pipe.start(feeding: feed)
+              audio = pipe
+            }
+
+            private nonisolated static func speechAllowed() async -> Bool {
+              await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { @Sendable status in
+                  continuation.resume(returning: status == .authorized)
+                }
+              }
+            }
+
+            // MARK: Pictures
+
+            func newFrame(_ image: UIImage) {
+              latestFrame = image
+              latestFrameAt = Date()
+            }
+
+            // Looks at the newest frame and keeps it if it is the sharpest so far.
+            private func takePicture() {
+              guard let frame = latestFrame, Date().timeIntervalSince(latestFrameAt) < 2 else { return }
+              let score = Self.sharpness(of: frame)
+              if score > bestSharpness {
+                bestSharpness = score
+                bestFrame = frame
+              }
+            }
+
+            private static func sharpness(of image: UIImage) -> Double {
+              guard let picture = image.cgImage else { return 0 }
+              let width = 120
+              let height = 200
+              var pixels = [UInt8](repeating: 0, count: width * height)
+              let drawn = pixels.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+                guard
+                  let context = CGContext(
+                    data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                else { return false }
+                context.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+              }
+              guard drawn else { return 0 }
+              var sum = 0.0
+              var squares = 0.0
+              for y in 1..<(height - 1) {
+                for x in 1..<(width - 1) {
+                  let i = y * width + x
+                  let left = Int(pixels[i - 1])
+                  let right = Int(pixels[i + 1])
+                  let up = Int(pixels[i - width])
+                  let down = Int(pixels[i + width])
+                  let edge = Double(left + right + up + down - 4 * Int(pixels[i]))
+                  sum += edge
+                  squares += edge * edge
+                }
+              }
+              let count = Double((width - 2) * (height - 2))
+              let mean = sum / count
+              return squares / count - mean * mean
+            }
+          }
+
+          // MARK: - Sound
+
+          // Hands microphone audio to the speech recognizer from the audio thread.
+          final class SpeechFeed: @unchecked Sendable {
+            private let lock = NSLock()
+            private var request: SFSpeechAudioBufferRecognitionRequest?
+
+            func replace(with new: SFSpeechAudioBufferRecognitionRequest?) {
+              lock.lock()
+              defer { lock.unlock() }
+              request?.endAudio()
+              request = new
+            }
+
+            func append(_ buffer: AVAudioPCMBuffer) {
+              lock.lock()
+              defer { lock.unlock() }
+              request?.append(buffer)
+            }
+          }
+
+          enum VoiceAudioError: LocalizedError {
+            case noMicrophone
+            var errorDescription: String? { "No microphone found" }
+          }
+
+          // Mic in and speaker out. Uses the glasses when they are connected.
+          final class VoiceAudio {
+            private var engine: AVAudioEngine?
+            private var player: AVAudioPlayerNode?
+            private let playFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+
+            var isRunning: Bool { engine?.isRunning ?? false }
+
+            func start(feeding feed: SpeechFeed) throws {
+              let session = AVAudioSession.sharedInstance()
+              try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetoothHFP, .defaultToSpeaker])
+              try session.setActive(true)
+              if let glasses = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+                try? session.setPreferredInput(glasses)
+              }
+
+              let engine = AVAudioEngine()
+              let player = AVAudioPlayerNode()
+              engine.attach(player)
+              engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+
+              let input = engine.inputNode
+              guard input.inputFormat(forBus: 0).channelCount > 0 else { throw VoiceAudioError.noMicrophone }
+              input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+                feed.append(buffer)
+              }
+              engine.prepare()
+              try engine.start()
+              player.play()
+              self.engine = engine
+              self.player = player
+            }
+
+            // Plays 24 kHz 16-bit audio and returns how many seconds it lasts.
+            func play(_ data: Data) -> Double {
+              let frames = data.count / 2
+              guard let player, engine?.isRunning == true, frames > 0,
+                let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(frames)),
+                let channel = buffer.floatChannelData?[0]
+              else { return 0 }
+              buffer.frameLength = AVAudioFrameCount(frames)
+              data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                for i in 0..<frames {
+                  channel[i] = Float(raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)) / 32768
+                }
+              }
+              player.scheduleBuffer(buffer, completionHandler: nil)
+              if !player.isPlaying { player.play() }
+              return Double(frames) / 24000
+            }
+
+            // Short tone so you know it heard the wake word.
+            func beep() {
+              guard let player, engine?.isRunning == true,
+                let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: 2400),
+                let channel = buffer.floatChannelData?[0]
+              else { return }
+              buffer.frameLength = 2400
+              for i in 0..<2400 {
+                let angle: Float = Float(i) * 2 * Float.pi * 880 / 24000
+                channel[i] = 0.2 * sinf(angle)
+              }
+              player.scheduleBuffer(buffer, completionHandler: nil)
+              if !player.isPlaying { player.play() }
+            }
+
+            // Drops anything still queued.
+            func clear() {
+              guard let player, engine?.isRunning == true else { return }
+              player.stop()
+              player.play()
+            }
+
+            func stop() {
+              engine?.inputNode.removeTap(onBus: 0)
+              player?.stop()
+              engine?.stop()
+              engine = nil
+              player = nil
+            }
+          }
+          SWIFT
+
+      - name: Switch to Bluetooth and hook up the camera
+        working-directory: toolkit/samples/CameraAccess
+        run: |
+          python3 -I - <<'PY'
+          import pathlib, plistlib
+
+          plist = pathlib.Path("CameraAccess/Info.plist")
+          info = plistlib.loads(plist.read_bytes())
+          # Wi-Fi streaming needs a paid Apple permission, so remove it.
+          for key in ("NSLocalNetworkUsageDescription", "NSBonjourServices",
+                      "NSAccessorySetupKitSupports", "WiFiAwareServices"):
+              info.pop(key, None)
+          info["UIBackgroundModes"].append("external-accessory")
+          info["UISupportedExternalAccessoryProtocols"] = ["com.meta.ar.wearable"]
+          info["CFBundleDisplayName"] = "VisionClaw"
+          info["NSMicrophoneUsageDescription"] = "Lets you talk to the AI."
+          info["NSSpeechRecognitionUsageDescription"] = "Listens for your wake word and question."
+          plist.write_bytes(plistlib.dumps(info))
+
+          def swap(path, old, new):
+              text = path.read_text()
+              if old not in text:
+                  raise SystemExit(f"Could not patch {path.name}")
+              path.write_text(text.replace(old, new))
+
+          swap(pathlib.Path("CameraAccess/ViewModels/CameraViewModel.swift"),
+               "    currentVideoFrame = image\n",
+               "    currentVideoFrame = image\n    VisionAI.shared.newFrame(image)\n")
+          swap(pathlib.Path("CameraAccess/Views/CameraView.swift"),
+               "    .navigationBarHidden(true)\n",
+               "    .navigationBarHidden(true)\n    .onAppear { VisionAI.shared.camera = viewModel }\n")
+          swap(pathlib.Path("CameraAccess.xcodeproj/project.pbxproj"),
+               "PRODUCT_BUNDLE_IDENTIFIER = com.meta.wearables.external.CameraAccess;",
+               "PRODUCT_BUNDLE_IDENTIFIER = local.visionclaw.gen2;")
+          PY
+
+      - name: Build the app
+        working-directory: toolkit/samples/CameraAccess
+        run: |
+          set -o pipefail
+          xcodebuild -project CameraAccess.xcodeproj -scheme CameraAccess -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Pack it for Sideloadly
+        run: |
+          mkdir -p out/Payload
+          cp -R "$RUNNER_TEMP"/dd/Build/Products/Release-iphoneos/*.app out/Payload/
+          cd out && zip -qry VisionClaw.ipa Payload
+
+      - name: Save the app
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/VisionClaw.ipa
+          archive: false
+
+      - name: Show what broke
+        if: failure()
+        run: |
+          found=$(grep -E "error:|error :" build.log 2>/dev/null | sort -u | head -40)
+          {
+            echo '### Build errors (screenshot this)'
+            echo '```'
+            echo "${found:-No error lines found. Open the failed step above.}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
