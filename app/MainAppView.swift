@@ -366,7 +366,7 @@ final class VisionAI {
   @ObservationIgnored private var beepedAt = Date.distantPast
 
   // Texting, recording and saying hi.
-  @ObservationIgnored private let announcer = Announcer()
+  @ObservationIgnored private let announcer = SpokenVoice()
   @ObservationIgnored private let messageSheet = MessageSheet()
   @ObservationIgnored private var actionTask: Task<Void, Never>?
   @ObservationIgnored private var answerOpen = false

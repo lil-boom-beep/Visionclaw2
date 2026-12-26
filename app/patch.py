@@ -22,9 +22,9 @@ def swap(path, old, new, times=1):
 
 
 # Our screen and assistant.
-shutil.copy(ours / "MainAppView.swift", "CameraAccess/Views/MainAppView.swift")
-# The project picks up new files in its folders by itself.
-shutil.copy(ours / "Actions.swift", "CameraAccess/Views/Actions.swift")
+# The project only builds files it already lists, so both of ours go into one.
+pathlib.Path("CameraAccess/Views/MainAppView.swift").write_text(
+    (ours / "MainAppView.swift").read_text() + "\n" + (ours / "Actions.swift").read_text())
 
 # Settings iOS reads from the app.
 plist = pathlib.Path("CameraAccess/Info.plist")

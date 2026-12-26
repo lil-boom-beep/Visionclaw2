@@ -372,7 +372,7 @@ enum CameraRoll {
 
 // Used for read-backs, so what you hear is exactly what gets sent.
 @MainActor
-final class Announcer {
+final class SpokenVoice {
   private let voice = AVSpeechSynthesizer()
 
   func say(_ text: String) async {
