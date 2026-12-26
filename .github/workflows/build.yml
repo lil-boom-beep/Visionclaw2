@@ -10,7 +10,12 @@ on:
 
 jobs:
   build:
-    runs-on: xcode-27
+    # GitHub's Xcode 27 Macs are sometimes unavailable, so also try the Xcode 26 ones.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
       - name: Get Meta's glasses toolkit
@@ -885,12 +890,12 @@ jobs:
         run: |
           mkdir -p out/Payload
           cp -R "$RUNNER_TEMP"/dd/Build/Products/Release-iphoneos/*.app out/Payload/
-          cd out && zip -qry VisionClaw.ipa Payload
+          cd out && zip -qry "VisionClaw-${{ matrix.runner }}.ipa" Payload
 
       - name: Save the app
         uses: actions/upload-artifact@v7
         with:
-          path: out/VisionClaw.ipa
+          path: out/VisionClaw-${{ matrix.runner }}.ipa
           archive: false
 
       - name: Show what broke
