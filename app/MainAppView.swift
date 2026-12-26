@@ -119,7 +119,7 @@ struct VisionAIBar: View {
     .padding(.vertical, 10)
     .frame(maxWidth: .infinity)
     .background(Color.black)
-    .sheet(isPresented: $showSettings) { VisionAISettings() }
+    .sheet(isPresented: $showSettings, onDismiss: { ai.settingsChanged() }) { VisionAISettings() }
   }
 
   private func action(
@@ -275,6 +275,7 @@ final class VisionAI {
   @ObservationIgnored private var wholeTranscript = false
   @ObservationIgnored private var carried = ""
   @ObservationIgnored private var lastWords: [String] = []
+  @ObservationIgnored private var wakeEnd = 0
 
   @ObservationIgnored private var question = ""
   @ObservationIgnored private var heardAt = Date()
@@ -347,6 +348,18 @@ final class VisionAI {
 
   func stop() {
     shutDown("Off. Tap Start to wake it up")
+  }
+
+  // New key, wake word or style: use them from the next question on.
+  func settingsChanged() {
+    if phase == .off {
+      if !apiKey.isEmpty { status = "Tap Start to wake it up" }
+      return
+    }
+    guard replyDone else { return }
+    closeSocket()
+    configIndex = 0
+    if phase == .waiting { waitForWakeWord() }
   }
 
   // The camera screen calls this when it appears.
@@ -528,6 +541,7 @@ final class VisionAI {
     case .waiting:
       if let after = afterWakeWord(text) {
         startQuestion()
+        wakeEnd = words.count - Self.words(after).count
         update(after)
       }
     case .hearing:
@@ -540,14 +554,19 @@ final class VisionAI {
         wholeTranscript = true
       }
       if let after {
+        wakeEnd = words.count - Self.words(after).count
         update(after)
       } else if wholeTranscript {
         update(carried.isEmpty ? text : carried + " " + text)
+      } else if words.count > wakeEnd {
+        // The iPhone rewrote the wake word as something else. Keep what came after it.
+        update(words.dropFirst(wakeEnd).joined(separator: " "))
       }
     case .thinking, .speaking:
       // The reply check stops it from reacting to its own voice.
       if let after = afterWakeWord(text), afterWakeWord(reply) == nil {
         startQuestion()
+        wakeEnd = words.count - Self.words(after).count
         update(after)
       } else if words.contains("stop"), !Self.words(reply).contains("stop") {
         stopReply()
