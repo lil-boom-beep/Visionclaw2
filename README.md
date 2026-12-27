@@ -29,6 +29,14 @@ After each answer it keeps listening, so just keep talking. Say **"stop"** or **
 
 A chime means it started listening. A soft beep every 5 seconds means the mic is on; change or turn it off under the gear.
 
+## Your own voice
+Needs an iPhone 12 or later.
+1. **Settings → Accessibility → Personal Voice → Create a Personal Voice**, and read the sentences.
+2. On the same screen turn on **Allow Apps to Request to Use**.
+3. In Lil Boom: gear → **Talk in my own voice** → allow. Close and reopen the app once.
+
+If iPhone will not play your voice (it may not when Lil Boom is off screen), you hear the normal AI voice instead.
+
 ## Using other apps
 Tap **Start**, then switch to Instagram, TikTok or anything else; Lil Boom keeps listening. Turn on the **TikTok** switch so their sound stays normal (it listens with the iPhone mic; without it, it uses the glasses mic and other sound drops to call quality). When it hears you it turns other sound down. iPhone does not let a background app pause another app. Texting and Snapchat's last step need Lil Boom on screen.
 

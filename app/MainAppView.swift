@@ -286,7 +286,21 @@ struct VisionAISettings: View {
   @AppStorage("duckOthers") private var duckOthers = true
   @AppStorage("callOuts") private var callOuts = false
   @AppStorage("chartStyle") private var chartStyle = ""
+  @AppStorage("myVoice") private var myVoice = false
+  @State private var voiceNote = ""
   @Environment(\.dismiss) private var dismiss
+
+  // Asks iPhone for their Personal Voice and says what happened.
+  private func checkVoice() async {
+    guard myVoice else { return }
+    if await SpokenVoice.allow() == false {
+      voiceNote = "iPhone said no. Make your Personal Voice first, turn on \"Allow Apps to Request to Use\", then close and reopen Lil Boom."
+    } else if let mine = SpokenVoice.mine {
+      voiceNote = "Using \(mine.name)."
+    } else {
+      voiceNote = "No Personal Voice yet. iPhone Settings, Accessibility, Personal Voice. Then close and reopen Lil Boom."
+    }
+  }
 
   var body: some View {
     NavigationStack {
@@ -306,6 +320,13 @@ struct VisionAISettings: View {
         }
         Section("How should it talk? (optional)") {
           TextField("Example: short and blunt", text: $extra, axis: .vertical)
+        }
+        Section("Voice") {
+          Toggle("Talk in my own voice", isOn: $myVoice)
+          if myVoice {
+            Text(voiceNote)
+            Button("Hear it") { VisionAI.shared.testVoice() }
+          }
         }
         Section("Conversation") {
           Toggle("Keep listening after answers", isOn: $conversation)
@@ -355,6 +376,7 @@ struct VisionAISettings: View {
         }
       }
       .navigationTitle("Settings")
+      .task(id: myVoice) { await checkVoice() }
       .toolbar {
         Button("Done") { dismiss() }
       }
@@ -452,6 +474,12 @@ final class VisionAI {
   @ObservationIgnored private var chartCheckedAt = Date.distantPast
   @ObservationIgnored private var lastShotID = ""
   @ObservationIgnored private var calledOut: Set<String> = []
+
+  // Speaking a reply in their own voice.
+  @ObservationIgnored private var ownVoice = false
+  @ObservationIgnored private var spokenCount = 0
+  @ObservationIgnored private var heldAudio: [Data] = []
+  @ObservationIgnored private var voiceAskedAt: Date?
 
   private var usesPhoneCamera: Bool { UserDefaults.standard.bool(forKey: "phoneCamera") }
   private var usesPhoneMic: Bool { UserDefaults.standard.bool(forKey: "phoneMic") }
@@ -730,9 +758,12 @@ final class VisionAI {
         giveUp("No answer. Check your internet and try again.")
       }
     case .speaking:
-      if replyDone {
-        if Date() > playbackEndsAt.addingTimeInterval(0.5) { afterReply() }
-      } else if Date() > playbackEndsAt.addingTimeInterval(12) {
+      let notStarted = voiceAskedAt != nil && !announcer.started
+      if notStarted, let asked = voiceAskedAt, Date().timeIntervalSince(asked) > 2.5 {
+        useAIVoice()
+      } else if replyDone {
+        if !notStarted, !announcer.isSpeaking, Date() > playbackEndsAt.addingTimeInterval(0.5) { afterReply() }
+      } else if !announcer.isSpeaking, Date() > playbackEndsAt.addingTimeInterval(12) {
         giveUp("Lost the connection. Try again.")
       }
     case .confirming:
@@ -768,6 +799,8 @@ final class VisionAI {
 
   private func giveUp(_ message: String) {
     cancelExchange()
+    announcer.hush()
+    resetVoice()
     replyDone = true
     audio?.clear()
     waitForWakeWord()
@@ -1089,6 +1122,8 @@ final class VisionAI {
   private func interrupt() {
     if !replyDone { cancelExchange() }
     replyDone = true
+    announcer.hush()
+    resetVoice()
     audio?.clear()
     playbackEndsAt = Date()
   }
@@ -1166,6 +1201,9 @@ final class VisionAI {
       try await Task.sleep(for: .milliseconds(400))
     }
     try await ws.send(.string(Self.json(["realtimeInput": ["text": text]])))
+    resetVoice()
+    ownVoice = SpokenVoice.mine != nil
+    announcer.started = false
 
     var gotSomething = false
     var spokeAfterTool = true
@@ -1177,6 +1215,7 @@ final class VisionAI {
       if let call = message["toolCall"] as? [String: Any],
         let requests = call["functionCalls"] as? [[String: Any]]
       {
+        speakReply(all: true)
         var answers: [[String: Any]] = []
         for request in requests {
           let name = request["name"] as? String ?? ""
@@ -1192,6 +1231,10 @@ final class VisionAI {
         phase = .thinking
         status = "Thinking..."
         reply = ""
+        spokenCount = 0
+        heldAudio = []
+        voiceAskedAt = nil
+        announcer.started = false
         askedAt = Date()
         try await ws.send(.string(Self.json(["toolResponse": ["functionResponses": answers]])))
         // What it says after an action can be tiny or nothing at all.
@@ -1208,7 +1251,13 @@ final class VisionAI {
             let base64 = inline["data"] as? String,
             let pcm = Data(base64Encoded: base64)
           {
-            play(pcm)
+            if ownVoice {
+              // Kept in case their voice will not play.
+              heldAudio.append(pcm)
+              playbackEndsAt = max(playbackEndsAt, Date())
+            } else {
+              play(pcm)
+            }
             gotSomething = true
             spokeAfterTool = true
           }
@@ -1219,10 +1268,14 @@ final class VisionAI {
       {
         reply += piece
         caption = reply
+        speakReply(all: false)
         gotSomething = true
       }
       if content["turnComplete"] as? Bool == true && gotSomething { break }
     }
+    speakReply(all: true)
+    // Sound with no words to read: play it as it came.
+    if ownVoice, voiceAskedAt == nil, !heldAudio.isEmpty { useAIVoice() }
     replyDone = true
     lastExchangeAt = Date()
     // With no closing words there may be leftovers, so do not reuse the connection.
@@ -1407,7 +1460,10 @@ final class VisionAI {
     let who = (arguments["contact"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let message = (arguments["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     // Let anything it is already saying finish first.
-    while Date() < playbackEndsAt, !Task.isCancelled {
+    let waitedFrom = Date()
+    while Date() < playbackEndsAt || (announcer.isSpeaking && Date().timeIntervalSince(waitedFrom) < 15),
+      !Task.isCancelled
+    {
       try? await Task.sleep(for: .milliseconds(100))
     }
     if Task.isCancelled { return "Not sent: cancelled." }
@@ -1503,6 +1559,54 @@ final class VisionAI {
   func opened(_ url: URL) {
     guard url.scheme == "cameraaccess", url.host == "lilboom" else { return }
     shortcutResult = url.query?.contains("sent=1") == true
+  }
+
+  // MARK: Their own voice
+
+  func testVoice() {
+    Task { await self.announcer.say("Yo, it's \(self.wakeWord), talking in your voice.") }
+  }
+
+  private func resetVoice() {
+    ownVoice = false
+    spokenCount = 0
+    heldAudio = []
+    voiceAskedAt = nil
+  }
+
+  // Reads the reply in their voice, a sentence at a time as it arrives.
+  private func speakReply(all: Bool) {
+    guard ownVoice else { return }
+    let rest = String(reply.dropFirst(spokenCount))
+    var part = rest
+    if !all {
+      // Only cut after a finished sentence, so a price like 21500.25 stays whole.
+      var cut: String.Index?
+      var index = rest.startIndex
+      while index < rest.endIndex {
+        let next = rest.index(after: index)
+        if ".!?".contains(rest[index]), next < rest.endIndex, rest[next].isWhitespace { cut = next }
+        index = next
+      }
+      guard let cut else { return }
+      part = String(rest[..<cut])
+    }
+    guard part.contains(where: { $0.isLetter || $0.isNumber }) else { return }
+    spokenCount += part.count
+    if voiceAskedAt == nil { voiceAskedAt = Date() }
+    announcer.queue(part)
+    if phase == .thinking {
+      phase = .speaking
+      status = "Speaking. Say \"stop\" to end."
+    }
+  }
+
+  // If their voice will not play (iPhone may block it off screen), use the AI's.
+  private func useAIVoice() {
+    announcer.hush()
+    let held = heldAudio
+    resetVoice()
+    held.forEach { play($0) }
   }
 
   // MARK: Charts

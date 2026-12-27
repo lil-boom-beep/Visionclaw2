@@ -479,14 +479,64 @@ enum CameraRoll {
 
 // MARK: - The iPhone's own voice
 
-// Used for read-backs, so what you hear is exactly what gets sent.
+// Used for read-backs, so what you hear is exactly what gets sent. With "my own
+// voice" on, it is the Personal Voice they recorded in iPhone Settings.
 @MainActor
-final class SpokenVoice {
+final class SpokenVoice: NSObject {
   private let voice = AVSpeechSynthesizer()
+  // True once the newest words have actually begun to play.
+  var started = false
+
+  override init() {
+    super.init()
+    voice.delegate = self
+  }
+
+  static func allow() async -> Bool {
+    await withCheckedContinuation { continuation in
+      AVSpeechSynthesizer.requestPersonalVoiceAuthorization { @Sendable status in
+        continuation.resume(returning: status == .authorized)
+      }
+    }
+  }
+
+  // Their voice, if the switch is on and iPhone lets us use it.
+  static var mine: AVSpeechSynthesisVoice? {
+    guard UserDefaults.standard.bool(forKey: "myVoice"),
+      AVSpeechSynthesizer.personalVoiceAuthorizationStatus == .authorized
+    else { return nil }
+    return AVSpeechSynthesisVoice.speechVoices().first { $0.voiceTraits.contains(.isPersonalVoice) }
+  }
+
+  var isSpeaking: Bool { voice.isSpeaking }
+
+  // Adds to the end of what is being said.
+  func queue(_ text: String) {
+    speak(text, as: Self.mine)
+  }
+
+  private func speak(_ text: String, as chosen: AVSpeechSynthesisVoice?) {
+    let utterance = AVSpeechUtterance(string: text)
+    if let chosen { utterance.voice = chosen }
+    voice.speak(utterance)
+  }
 
   func say(_ text: String) async {
     voice.stopSpeaking(at: .immediate)
-    voice.speak(AVSpeechUtterance(string: text))
+    started = false
+    let mine = Self.mine
+    speak(text, as: mine)
+    if mine != nil {
+      let began = Date()
+      while !started, Date().timeIntervalSince(began) < 2.5, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+      // A read-back must be heard, so fall back to the normal voice.
+      if !started, !Task.isCancelled {
+        voice.stopSpeaking(at: .immediate)
+        speak(text, as: nil)
+      }
+    }
     try? await Task.sleep(for: .milliseconds(400))
     while voice.isSpeaking, !Task.isCancelled {
       try? await Task.sleep(for: .milliseconds(100))
@@ -495,6 +545,12 @@ final class SpokenVoice {
 
   func hush() {
     voice.stopSpeaking(at: .immediate)
+  }
+}
+
+extension SpokenVoice: AVSpeechSynthesizerDelegate {
+  nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    Task { @MainActor in self.started = true }
   }
 }
 
