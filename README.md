@@ -30,10 +30,24 @@ After each answer it keeps listening, so just keep talking. Say **"stop"** or **
 A chime means it started listening. A soft beep every 5 seconds means the mic is on; change or turn it off under the gear.
 
 ## Using other apps
-Tap **Start**, then switch to Instagram, TikTok or anything else; Lil Boom keeps listening. Turn on **TikTok mode** so their sound stays normal (it listens with the iPhone mic; without it, it uses the glasses mic and other sound drops to call quality). When it hears you it turns other sound down. iPhone does not let a background app pause another app. Texting and Snapchat's last step need Lil Boom on screen.
+Tap **Start**, then switch to Instagram, TikTok or anything else; Lil Boom keeps listening. Turn on the **TikTok** switch so their sound stays normal (it listens with the iPhone mic; without it, it uses the glasses mic and other sound drops to call quality). When it hears you it turns other sound down. iPhone does not let a background app pause another app. Texting and Snapchat's last step need Lil Boom on screen.
 
 ## iPhone camera
-Switch on **iPhone camera** to use the back camera instead of the glasses. iPhone only allows this while Lil Boom is on screen.
+Switch on **iPhone cam** to use the back camera instead of the glasses. iPhone only allows this while Lil Boom is on screen.
+
+## Charts
+1. On the iPhone: **Settings → General → Screen Capture** → turn **Full-Screen Previews** off, so screenshots save by themselves.
+2. In TradingView, take a screenshot.
+3. Say **"Lil Boom, check my chart"**. Allow **Full Access** to Photos when asked.
+
+Or switch on **Charts** and every new screenshot is read by itself. While it is on, every screenshot you take is sent to Google, so switch it off when you are done. It turns itself off when you turn Lil Boom off.
+
+With no recent screenshot it uses the camera, for a chart on another screen. It reads a picture, not a live feed, and can misread prices.
+
+## Trade log and call-outs
+**"Lil Boom, log long 2 MNQ"** saves a note on the phone. **"Read my log"** reads today's, **"delete last log"** removes one. Share the file from the gear.
+
+Under the gear, **Market time call-outs** says a heads-up on weekdays at 8:25, 9:25, 9:30, 10:00 and 11:00 New York time while Lil Boom is on. It does not know market holidays.
 
 ## Texting
 Say **"Lil Boom, text Tony get on the game"**. It reads it back and waits 5 seconds. Say **"no"** or a correction to hold it.

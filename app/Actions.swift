@@ -1,4 +1,5 @@
-// The iPhone camera, and the things Lil Boom can do: record a snap and send a text.
+// The iPhone camera, and the things Lil Boom can do: record a snap, send a text,
+// read a chart screenshot, keep a trade log and call out market times.
 
 import AVFoundation
 import Contacts
@@ -494,5 +495,132 @@ final class SpokenVoice {
 
   func hush() {
     voice.stopSpeaking(at: .immediate)
+  }
+}
+
+// MARK: - Chart screenshots
+
+enum Screenshots {
+  static var decided: Bool { PHPhotoLibrary.authorizationStatus(for: .readWrite) != .notDetermined }
+
+  static var canRead: Bool {
+    let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    return status == .authorized || status == .limited
+  }
+
+  // With limited access, new screenshots stay hidden.
+  static var limited: Bool { PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited }
+
+  static func allow() async -> Bool {
+    _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+    return canRead
+  }
+
+  // The newest screenshot taken after a moment, if there is one.
+  static func newest(after: Date) -> PHAsset? {
+    let options = PHFetchOptions()
+    options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+    options.fetchLimit = 20
+    let recent = PHAsset.fetchAssets(with: .image, options: options)
+    for i in 0..<recent.count {
+      let asset = recent.object(at: i)
+      guard let made = asset.creationDate, made > after else { return nil }
+      if asset.mediaSubtypes.contains(.photoScreenshot) { return asset }
+    }
+    return nil
+  }
+
+  static func picture(_ asset: PHAsset) async -> UIImage? {
+    let options = PHImageRequestOptions()
+    options.deliveryMode = .highQualityFormat
+    options.isNetworkAccessAllowed = true
+    return await withCheckedContinuation { continuation in
+      PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) {
+        @Sendable data, _, _, _ in
+        continuation.resume(returning: data.flatMap { UIImage(data: $0) })
+      }
+    }
+  }
+}
+
+// MARK: - Trade log
+
+// Notes spoken out loud, one per line, kept only on the phone.
+enum TradeLog {
+  static var file: URL {
+    URL.documentsDirectory.appendingPathComponent("trade-log.txt")
+  }
+
+  static var exists: Bool { !lines().isEmpty }
+
+  private static func stamp(_ format: String) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = format
+    return formatter.string(from: Date())
+  }
+
+  private static func lines() -> [String] {
+    let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    return text.split(separator: "\n").map { String($0) }
+  }
+
+  private static func write(_ lines: [String]) -> Bool {
+    let text = lines.map { $0 + "\n" }.joined()
+    return (try? text.write(to: file, atomically: true, encoding: .utf8)) != nil
+  }
+
+  static func add(_ note: String) -> Bool {
+    // Never write over a log that is there but cannot be read right now.
+    if FileManager.default.fileExists(atPath: file.path), (try? Data(contentsOf: file)) == nil { return false }
+    return write(lines() + ["\(stamp("yyyy-MM-dd HH:mm"))  \(note)"])
+  }
+
+  static func removeLast() -> String? {
+    var all = lines()
+    guard let last = all.popLast(), write(all) else { return nil }
+    return String(last.dropFirst(16)).trimmingCharacters(in: .whitespaces)
+  }
+
+  // Today's notes as "09:41, the note".
+  static func today() -> [String] {
+    let day = stamp("yyyy-MM-dd")
+    return lines().filter { $0.hasPrefix(day) }.map { line in
+      let time = line.dropFirst(11).prefix(5)
+      let note = line.dropFirst(16).trimmingCharacters(in: .whitespaces)
+      return "\(time), \(note)"
+    }
+  }
+}
+
+// MARK: - Market time call-outs
+
+enum MarketClock {
+  // Weekdays, New York time.
+  private static let calls: [(hour: Int, minute: Int, words: String)] = [
+    (8, 25, "Five minutes to 8:30. Check for news."),
+    (9, 25, "Five minutes to the New York open."),
+    (9, 30, "New York is open. Let the first move show itself."),
+    (10, 0, "Ten o'clock. Silver bullet window is open."),
+    (11, 0, "Eleven o'clock. Morning window is done. No forcing trades."),
+  ]
+
+  // The call that is due now, with a key so it is only said once a day.
+  static func due(at now: Date, said: Set<String>) -> (key: String, words: String)? {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+    let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: now)
+    guard let weekday = parts.weekday, (2...6).contains(weekday),
+      let hour = parts.hour, let minute = parts.minute
+    else { return nil }
+    let nowMinutes = hour * 60 + minute
+    for call in calls {
+      let start = call.hour * 60 + call.minute
+      // Two minutes of slack, in case it was busy talking right on time.
+      guard nowMinutes >= start, nowMinutes < start + 2 else { continue }
+      let key = "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0) \(start)"
+      if !said.contains(key) { return (key, call.words) }
+    }
+    return nil
   }
 }

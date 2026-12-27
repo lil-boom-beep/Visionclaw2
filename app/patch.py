@@ -41,6 +41,8 @@ info["NSSpeechRecognitionUsageDescription"] = "Listens for your wake word and qu
 info["NSContactsUsageDescription"] = "Finds who you want to text."
 info["NSCameraUsageDescription"] = "Uses the iPhone camera when you switch it on."
 info["NSPhotoLibraryAddUsageDescription"] = "Saves the videos you record."
+info["NSPhotoLibraryUsageDescription"] = "Reads your newest screenshot so it can go over your chart."
+info["PHPhotoLibraryPreventAutomaticLimitedAccessAlert"] = True
 plist.write_bytes(plistlib.dumps(info))
 
 view_model = "CameraAccess/ViewModels/CameraViewModel.swift"

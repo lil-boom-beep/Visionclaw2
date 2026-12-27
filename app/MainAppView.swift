@@ -72,13 +72,16 @@ struct VisionAIBar: View {
           .clipShape(RoundedRectangle(cornerRadius: 14))
       }
       HStack(spacing: 8) {
-        chip("iPhone camera", icon: "iphone", on: phoneCamera) {
+        chip("iPhone cam", icon: "iphone", on: phoneCamera) {
           phoneCamera.toggle()
           ai.cameraSourceChanged()
         }
-        chip("TikTok mode", icon: "music.note", on: phoneMic) {
+        chip("TikTok", icon: "music.note", on: phoneMic) {
           phoneMic.toggle()
           ai.audioModeChanged()
+        }
+        chip("Charts", icon: "chart.line.uptrend.xyaxis", on: ai.chartMode) {
+          ai.toggleChartMode()
         }
         Spacer(minLength: 0)
       }
@@ -177,6 +180,7 @@ struct VisionAIBar: View {
     Button(action: flip) {
       Label(title, systemImage: on ? "checkmark.circle.fill" : icon)
         .font(.caption.weight(.semibold))
+        .lineLimit(1)
     }
     .buttonStyle(.bordered)
     .buttonBorderShape(.capsule)
@@ -280,6 +284,8 @@ struct VisionAISettings: View {
   @AppStorage("greetBack") private var greetBack = true
   @AppStorage("autoSend") private var autoSend = false
   @AppStorage("duckOthers") private var duckOthers = true
+  @AppStorage("callOuts") private var callOuts = false
+  @AppStorage("chartStyle") private var chartStyle = ""
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -307,7 +313,15 @@ struct VisionAISettings: View {
         }
         Section("Other apps") {
           Toggle("Turn other sound down while I talk", isOn: $duckOthers)
-          Text("Turn on TikTok mode on the main screen so videos and music sound normal. It listens with the iPhone mic.")
+          Text("Turn on the TikTok switch on the main screen so videos and music sound normal. It listens with the iPhone mic.")
+        }
+        Section("Trading") {
+          Toggle("Market time call-outs", isOn: $callOuts)
+          Text("Weekdays, New York time: 8:25, 9:25, 9:30, 10:00 and 11:00. Lil Boom has to be on. It does not know market holidays.")
+          TextField("How to read my charts (optional)", text: $chartStyle, axis: .vertical)
+          if TradeLog.exists {
+            ShareLink("Share my trade log", item: TradeLog.file)
+          }
         }
         Section("Texting") {
           Toggle("Send by itself (needs shortcut)", isOn: $autoSend)
@@ -333,6 +347,9 @@ struct VisionAISettings: View {
           Text("A chime means it started listening. The soft beep means the mic is on.")
           Text("\"Text Tony get on the game\": it reads it back and waits 5 seconds. Say \"no\" or a correction to hold it.")
           Text("\"Snap this\": it records until you say \"done\". You tap the last step in Snapchat.")
+          Text("Charts: screenshot TradingView, then say \"check my chart\". With the Charts switch on, every new screenshot is read by itself, and every one is sent to Google.")
+          Text("It reads the picture, not a live feed, and can misread prices. Check levels yourself.")
+          Text("\"Log long 2 MNQ\" saves a note. \"Read my log\" reads today's. \"Delete last log\" removes one.")
           Text("iPhone camera: uses the back camera instead of the glasses, only while Lil Boom is on screen.")
           Text("Each question sends your words and one photo to Google. While it waits for a follow-up, anything it hears can be sent.")
         }
@@ -363,6 +380,7 @@ final class VisionAI {
   private(set) var asking = false
   private(set) var snapURL: URL?
   private(set) var waitingText: (person: Person, message: String)?
+  private(set) var chartMode = false
 
   var isOn: Bool { phase != .off }
 
@@ -427,6 +445,13 @@ final class VisionAI {
   @ObservationIgnored private var doneHeardAt: Date?
   @ObservationIgnored private var ducking = false
   @ObservationIgnored private var waitingSince = Date.distantPast
+
+  // Charts and call-outs.
+  @ObservationIgnored private var aboutChart = false
+  @ObservationIgnored private var chartSince = Date()
+  @ObservationIgnored private var chartCheckedAt = Date.distantPast
+  @ObservationIgnored private var lastShotID = ""
+  @ObservationIgnored private var calledOut: Set<String> = []
 
   private var usesPhoneCamera: Bool { UserDefaults.standard.bool(forKey: "phoneCamera") }
   private var usesPhoneMic: Bool { UserDefaults.standard.bool(forKey: "phoneMic") }
@@ -494,6 +519,7 @@ final class VisionAI {
     text += "If they ask about a product, name it, and use Google Search for where to buy it and the price. "
     text += "If you cannot tell from the picture, say so. "
     text += "If they only greet you or say your name, greet them back in a few casual words, like 'Wassup king' or 'Yo, what's going on'. "
+    text += "A price you got from search may be delayed, so never call it live. "
     text += "When they ask you to text someone, call send_text right away with their exact words. Never say a text was sent unless the tool says it was."
     let extra = (UserDefaults.standard.string(forKey: "extraInstructions") ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,6 +538,7 @@ final class VisionAI {
     generation += 1
     let mine = generation
     phase = .waiting
+    chartSince = Date()
     status = "Starting..."
     UIApplication.shared.isIdleTimerDisabled = true
     Task { await self.setUp(mine) }
@@ -594,6 +621,9 @@ final class VisionAI {
     ducking = false
     asking = false
     answerOpen = false
+    // Screenshots are only sent while they can see the switch is on.
+    chartMode = false
+    aboutChart = false
     ticker?.cancel()
     ticker = nil
     cancelExchange()
@@ -678,7 +708,9 @@ final class VisionAI {
     case .waiting:
       // The iPhone stops listening after about a minute, so start fresh before that.
       if Date().timeIntervalSince(recognitionStarted) > 55 { listenAgain() }
+      if !watchForChart() { callTheClock() }
     case .hearing:
+      if waitingForFollowUp, question.isEmpty, watchForChart() { break }
       takePicture()
       let silent = Date().timeIntervalSince(changedAt)
       let total = Date().timeIntervalSince(heardAt)
@@ -852,8 +884,11 @@ final class VisionAI {
     text.lowercased()
       .replacingOccurrences(of: "'", with: "")
       .replacingOccurrences(of: "\u{2019}", with: "")
-      .split { !$0.isLetter && !$0.isNumber }
-      .map { String($0) }
+      // Keeps prices whole: 21,500.25 stays one number.
+      .replacingOccurrences(of: #"(?<=\d),(?=\d{3})"#, with: "", options: .regularExpression)
+      .split { !$0.isLetter && !$0.isNumber && $0 != "." }
+      .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+      .filter { !$0.isEmpty }
   }
 
   // Other ways the phone may write down the same sounds.
@@ -928,10 +963,18 @@ final class VisionAI {
       waitingForFollowUp = true
       heardAt = Date()
       listenAgain()
-    } else if Self.wantsSnap(Self.words(question)) {
-      startSnap()
     } else {
-      ask()
+      let words = Self.words(question)
+      let isText = words.contains("text") || words.contains("message")
+      if !isText, Self.wantsSnap(words) {
+        startSnap()
+      } else if !isText, let command = Self.logCommand(words) {
+        runLog(command)
+      } else if !isText, Self.wantsChart(words) {
+        startChart(question)
+      } else {
+        ask()
+      }
     }
   }
 
@@ -979,6 +1022,7 @@ final class VisionAI {
     greeting = false
     followUp = false
     waitingForFollowUp = false
+    aboutChart = false
     status = "Say \"\(wakeWord)\""
     question = ""
     listenAgain()
@@ -997,8 +1041,10 @@ final class VisionAI {
     carried = ""
     caption = ""
     sentPhoto = nil
+    aboutChart = false
     heardAt = Date()
     changedAt = Date()
+    announcer.hush()
     playChime()
     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     startPictures()
@@ -1019,7 +1065,11 @@ final class VisionAI {
     audio?.gotIt()
     beepedAt = Date()
     listenAgain()
-    exchangeTask = Task { await self.answer(text) }
+    var asked = text
+    if aboutChart {
+      asked += "\n\n(If this is about the chart, answer from the screenshot sent before, not this camera picture.)"
+    }
+    exchangeTask = Task { await self.answer(asked) }
   }
 
   // Only the wake word was said: say hi back, then listen.
@@ -1054,18 +1104,19 @@ final class VisionAI {
     socket = nil
   }
 
-  private func answer(_ text: String, pictures: Bool = true) async {
+  private func answer(_ text: String, pictures: Bool = true, shot: UIImage? = nil) async {
     // The real photo takes about a second to arrive from the glasses.
-    while !Task.isCancelled, pictures, photoPending,
+    while !Task.isCancelled, pictures, shot == nil, photoPending,
       Date().timeIntervalSince(photoAskedAt) < (bestFrame == nil ? 4.5 : 2.5)
     {
       try? await Task.sleep(for: .milliseconds(100))
     }
     if Task.isCancelled { return }
-    let photo = pictures ? hiResPhoto ?? bestFrame : nil
+    let photo = shot ?? (pictures ? hiResPhoto ?? bestFrame : nil)
     sentPhoto = photo
     if pictures, photo == nil { status = "Thinking... (no camera picture)" }
-    let jpeg = photo.map { Self.jpeg($0) }
+    // A screenshot keeps more detail, so the price labels stay readable.
+    let jpeg = photo.map { Self.jpeg($0, limit: shot == nil ? 1600 : 2400) }
 
     acted = false
     sentThisTurn = []
@@ -1454,6 +1505,170 @@ final class VisionAI {
     shortcutResult = url.query?.contains("sent=1") == true
   }
 
+  // MARK: Charts
+
+  // The Charts switch: every new screenshot gets read out loud.
+  func toggleChartMode() {
+    if chartMode {
+      chartMode = false
+      return
+    }
+    Task {
+      guard await Screenshots.allow(), !Screenshots.limited else {
+        status = "In iPhone Settings, give Lil Boom Full Access to Photos first"
+        return
+      }
+      chartSince = Date()
+      chartMode = true
+      if phase == .off { status = "Charts on. Now tap Start" }
+    }
+  }
+
+  private static func wantsChart(_ words: [String]) -> Bool {
+    let said = " " + words.joined(separator: " ") + " "
+    return [
+      " my chart ", " check the chart ", " check this chart ", " read the chart ", " read this chart ",
+      " analyze the chart ", " analyze this chart ", " chart check ", " check chart ", " tradingview ",
+      " trading view ", " market analysis ", " analyze the market ", " my screenshot ",
+      " check the screenshot ", " read the screenshot ",
+    ].contains { said.contains($0) }
+  }
+
+  // Starts reading a new screenshot if there is one. True if it did.
+  private func watchForChart() -> Bool {
+    guard chartMode, Date().timeIntervalSince(chartCheckedAt) > 1, Screenshots.canRead else { return false }
+    chartCheckedAt = Date()
+    guard let shot = Screenshots.newest(after: chartSince), shot.localIdentifier != lastShotID else { return false }
+    lastShotID = shot.localIdentifier
+    chartSince = shot.creationDate ?? Date()
+    announcer.hush()
+    startChart("Read this chart.")
+    return true
+  }
+
+  private func startChart(_ asked: String) {
+    followUp = false
+    waitingForFollowUp = false
+    maybeEcho = false
+    mayGreet = false
+    greeting = false
+    aboutChart = true
+    phase = .thinking
+    status = "Looking at your chart..."
+    caption = asked
+    sentPhoto = nil
+    reply = ""
+    replyDone = false
+    askedAt = Date()
+    audio?.gotIt()
+    beepedAt = Date()
+    listenAgain()
+    exchangeTask = Task { await self.answerChart(asked) }
+  }
+
+  private func answerChart(_ asked: String) async {
+    if !Screenshots.decided, UIApplication.shared.applicationState == .active {
+      _ = await Screenshots.allow()
+      askedAt = Date()
+    }
+    // A screenshot from the last few minutes beats any photo of a screen.
+    var shot: UIImage?
+    if Screenshots.canRead, let found = Screenshots.newest(after: Date().addingTimeInterval(-180)) {
+      lastShotID = found.localIdentifier
+      shot = await Screenshots.picture(found)
+    }
+    if Task.isCancelled { return }
+
+    var prompt = asked + "\n\n"
+    if shot != nil {
+      prompt += "This picture is a screenshot from their phone. Start with the words From your screenshot. "
+    } else {
+      prompt += "This picture is from their camera, maybe aimed at a chart on a screen. Start with the words From the camera. "
+      prompt += "If you cannot clearly read a chart, tell them to take a screenshot. "
+    }
+    prompt += "For this one you may use up to six short sentences, under 90 words. Give the symbol and timeframe if you can see them, "
+    prompt += "the bias, the nearest liquidity above and below, any fair value gap or order block that matters, "
+    prompt += "and what would have to happen before a long or a short makes sense. "
+    prompt += "Only say prices you can clearly read in the picture, and say when you cannot. "
+    prompt += "If the setup is weak or unclear, say it is a wait. Do not tell them to buy or sell. "
+    prompt += "If the picture is not a price chart, ignore all of this and just answer what they asked."
+    let own = (UserDefaults.standard.string(forKey: "chartStyle") ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !own.isEmpty { prompt += " Their own directions for charts: \(own)" }
+    await answer(prompt, shot: shot)
+  }
+
+  // MARK: Trade log
+
+  private enum LogCommand { case add(String), read, undo }
+
+  private static func logCommand(_ words: [String]) -> LogCommand? {
+    var rest = words[...]
+    while let first = rest.first, ["yo", "hey", "ayy", "aye", "can", "could", "you", "ya", "please"].contains(first) {
+      rest = rest.dropFirst()
+    }
+    let said = rest.joined(separator: " ")
+    let reads = ["read my log", "read the log", "read my trade log", "read my journal", "read back my log", "read my trades"]
+    if reads.contains(where: { said.hasPrefix($0) }) { return .read }
+    let undos = [
+      "delete last log", "delete the last log", "delete my last log", "delete that log", "scratch that log",
+      "delete last entry", "delete the last entry",
+    ]
+    if undos.contains(where: { said.hasPrefix($0) }) { return .undo }
+    guard let first = rest.first, first == "log" || first == "journal" else { return nil }
+    var note = rest.dropFirst()
+    // "Log in to..." is not a note.
+    if let next = note.first, ["in", "into", "out", "on", "off"].contains(next) { return nil }
+    if let next = note.first, next == "this" || next == "that" { note = note.dropFirst() }
+    return note.isEmpty ? nil : .add(note.joined(separator: " "))
+  }
+
+  private func runLog(_ command: LogCommand) {
+    followUp = false
+    waitingForFollowUp = false
+    phase = .confirming
+    sentPhoto = nil
+    audio?.gotIt()
+    beepedAt = Date()
+
+    let words: String
+    switch command {
+    case .add(let note):
+      words = TradeLog.add(note) ? "Logged: \(note)" : "I couldn't save that."
+    case .undo:
+      if let gone = TradeLog.removeLast() {
+        words = "Removed: \(gone)"
+      } else {
+        words = "Your log is empty."
+      }
+    case .read:
+      let today = TradeLog.today()
+      if today.isEmpty {
+        words = "Nothing logged today."
+      } else {
+        let count = today.count == 1 ? "1 note" : "\(today.count) notes"
+        words = "\(count) today. " + today.suffix(5).joined(separator: ". ")
+      }
+    }
+    status = "Trade log"
+    caption = words
+    actionTask = Task {
+      await self.announcer.say(words)
+      if !Task.isCancelled { self.waitForWakeWord() }
+    }
+  }
+
+  // MARK: Call-outs
+
+  private func callTheClock() {
+    guard UserDefaults.standard.bool(forKey: "callOuts"), audio?.isRunning == true,
+      let call = MarketClock.due(at: Date(), said: calledOut)
+    else { return }
+    calledOut.insert(call.key)
+    caption = call.words
+    Task { await self.announcer.say(call.words) }
+  }
+
   // MARK: Snaps
 
   private static func wantsSnap(_ words: [String]) -> Bool {
@@ -1626,9 +1841,9 @@ final class VisionAI {
   }
 
   // Turned upright, and no bigger than needed, before it is sent.
-  private static func jpeg(_ image: UIImage) -> Data {
+  private static func jpeg(_ image: UIImage, limit: CGFloat) -> Data {
     let longest = max(image.size.width, image.size.height, 1)
-    let scale = min(1, 1600 / longest)
+    let scale = min(1, limit / longest)
     let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
     let format = UIGraphicsImageRendererFormat()
     format.scale = 1
